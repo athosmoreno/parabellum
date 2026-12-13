@@ -30,6 +30,32 @@ public sealed class SensitiveDataRedactorTests
     }
 
     [Theory]
+    [InlineData("""{"clientSecret": "super_secret_value"}""", "super_secret_value")]
+    [InlineData("""{"password":"db_password_123","apiKey":"key_xyz"}""", "db_password_123")]
+    [InlineData("client_secret=\"quoted_secret\"", "quoted_secret")]
+    [InlineData("card 4111 1111 1111 1234", "4111 1111 1111")]
+    [InlineData("card 4111-1111-1111-5678", "4111-1111-1111")]
+    [InlineData("cpf=12345678901", "12345678901")]
+    [InlineData("cpf=12345678901", "8901")]
+    [InlineData("cnpj=12345678000199", "0199")]
+    public void Redact_MasksJsonSecretsGroupedCardNumbersAndUnformattedCpfCnpj(string input, string forbiddenSubstring)
+    {
+        var redacted = SensitiveDataRedactor.Redact(input);
+        Assert.DoesNotContain(forbiddenSubstring, redacted);
+    }
+
+    [Theory]
+    [InlineData("/items/a0922d6f-2007-4169-a181-b961500608db", "/items/{id}")]
+    [InlineData("/accounts/acc-123/transactions", "/accounts/{id}/transactions")]
+    [InlineData("/bills/bill-456", "/bills/{id}")]
+    [InlineData("/v2/transactions", "/v2/transactions")]
+    [InlineData("/auth", "/auth")]
+    public void SanitizeUrlPathTemplate_ReplacesResourceIdentifiers(string path, string expected)
+    {
+        Assert.Equal(expected, SensitiveDataRedactor.SanitizeUrlPathTemplate(path));
+    }
+
+    [Theory]
     [InlineData("xxxx8670", "8670")]
     [InlineData("00012345-6", "3456")]
     [InlineData("981", "981")]

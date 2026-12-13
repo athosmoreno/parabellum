@@ -108,7 +108,9 @@ public static class DependencyInjection
             var opts = sp.GetRequiredService<IOptions<PluggyOptions>>().Value;
             client.BaseAddress = EnsureTrailingSlash(opts.BaseUrl);
             client.Timeout = TimeSpan.FromSeconds(30);
-        }).AddStandardResilienceHandler();
+        })
+        .RemoveAllLoggers()
+        .AddStandardResilienceHandler();
 
         services.AddSingleton<PluggyAuthTokenProvider>();
         services.AddTransient<PluggyAuthHandler>();
@@ -119,6 +121,7 @@ public static class DependencyInjection
             client.BaseAddress = EnsureTrailingSlash(opts.BaseUrl);
             client.Timeout = TimeSpan.FromSeconds(90);
         })
+        .RemoveAllLoggers()
         .AddHttpMessageHandler<PluggyAuthHandler>()
         .AddStandardResilienceHandler(resilience =>
         {

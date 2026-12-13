@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -9,6 +10,7 @@ using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using Parabellum.Application.Configuration;
+using Parabellum.Domain.Services;
 using Parabellum.Domain.Telemetry;
 
 namespace Parabellum.Infrastructure.Telemetry;
@@ -40,7 +42,7 @@ public static class TelemetryRegistration
             ? parsedEndpoint
             : null;
 
-        var otel = builder.Services.AddOpenTelemetry()
+        builder.Services.AddOpenTelemetry()
             .ConfigureResource(resource => resource.AddService(
                 serviceName: telemetryOptions.ServiceName,
                 serviceVersion: ParabellumDiagnostics.InstrumentationVersion))
@@ -52,14 +54,7 @@ public static class TelemetryRegistration
                     {
                         http.RecordException = false;
                         http.FilterHttpRequestMessage = _ => true;
-                        http.EnrichWithHttpRequestMessage = (activity, request) =>
-                        {
-                            // Strip query parameters from recorded URLs so opaque cursors or IDs do not leak into trace spans
-                            if (request.RequestUri is not null)
-                            {
-                                activity.SetTag("url.path_sanitized", request.RequestUri.AbsolutePath);
-                            }
-                        };
+                        http.EnrichWithHttpRequestMessage = SanitizeHttpActivity;
                     });
 
                 if (otlpEndpoint is not null)
@@ -83,7 +78,9 @@ public static class TelemetryRegistration
         builder.Logging.AddOpenTelemetry(logs =>
         {
             logs.IncludeFormattedMessage = true;
-            logs.IncludeScopes = true;
+            // Scopes are disabled on the OTLP log exporter because LogRecord.ForEachScope is read-only
+            // and cannot be mutated by a BaseProcessor; stdout JSON formatter still redacts and emits scopes.
+            logs.IncludeScopes = false;
             logs.AddProcessor(new RedactingOpenTelemetryLogProcessor());
 
             if (otlpEndpoint is not null)
@@ -92,8 +89,26 @@ public static class TelemetryRegistration
             }
         });
 
-        _ = otel;
         return builder;
+    }
+
+    internal static void SanitizeHttpActivity(Activity activity, HttpRequestMessage request)
+    {
+        if (request.RequestUri is null)
+        {
+            return;
+        }
+
+        var templatedPath = SensitiveDataRedactor.SanitizeUrlPathTemplate(request.RequestUri.AbsolutePath);
+        var sanitizedOriginAndPath = $"{request.RequestUri.Scheme}://{request.RequestUri.Authority}{templatedPath}";
+
+        // Overwrite/remove default OpenTelemetry tags that carry literal itemIds or query strings (cursors, accountIds).
+        activity.SetTag("url.full", sanitizedOriginAndPath);
+        activity.SetTag("http.url", sanitizedOriginAndPath);
+        activity.SetTag("url.path", templatedPath);
+        activity.SetTag("url.query", null);
+        activity.SetTag("url.path_sanitized", templatedPath);
+        activity.DisplayName = $"{request.Method} {templatedPath}";
     }
 
     private static void ConfigureOtlp(OtlpExporterOptions exporter, Uri endpoint, string? headers)
