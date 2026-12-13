@@ -9,6 +9,7 @@ using Parabellum.Application.Configuration;
 using Parabellum.Application.Pluggy;
 using Parabellum.Application.Sync;
 using Parabellum.Domain.Services;
+using Parabellum.Infrastructure.Configuration;
 using Parabellum.Infrastructure.Persistence;
 using Parabellum.Infrastructure.Pluggy;
 using Parabellum.Infrastructure.Scheduling;
@@ -73,20 +74,16 @@ public static class DependencyInjection
         services.AddOptions<PluggyOptions>()
             .Bind(configuration.GetSection(PluggyOptions.SectionName))
             .ValidateDataAnnotations()
-            .Validate(
-                opts => opts.GetDistinctItemIds().Count <= PluggyOptions.MeuPluggyMaxConnections,
-                $"Meu Pluggy personal use supports at most {PluggyOptions.MeuPluggyMaxConnections} itemIds.")
             .ValidateOnStart();
 
         services.AddOptions<TelemetryOptions>()
             .Bind(configuration.GetSection(TelemetryOptions.SectionName))
             .ValidateDataAnnotations()
-            .Validate(opts =>
-            {
-                _ = BrazilTime.ResolveTimeZone(opts.TimeZoneId);
-                return true;
-            }, "Telemetry:TimeZoneId must be a valid IANA or Windows timezone identifier.")
             .ValidateOnStart();
+
+        services.AddSingleton<IValidateOptions<DatabaseOptions>, DatabaseOptionsValidator>();
+        services.AddSingleton<IValidateOptions<PluggyOptions>, PluggyOptionsValidator>();
+        services.AddSingleton<IValidateOptions<TelemetryOptions>, TelemetryOptionsValidator>();
 
         services.AddDbContextFactory<ParabellumDbContext>((sp, optionsBuilder) =>
         {

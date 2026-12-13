@@ -44,13 +44,31 @@ chmod 600 .env
 
 Edite `.env` e substitua os valores de exemplo:
 
-- `Database__ConnectionString`: connection string do PostgreSQL. No Supabase, prefira o **Session Pooler**.
+- `Database__ConnectionString`: connection string de **runtime** usando o papel de menor privilégio `parabellum_worker` (somente DML, `NOBYPASSRLS`, `SSL Mode=Require`). No Supabase, prefira o **Session Pooler**.
+- `Database__DirectConnectionString`: connection string direta com usuário owner (`postgres`) usada apenas para `db migrate` e `backup` (`SSL Mode=Require`).
+- `Database__AutoMigrateOnStartup`: mantenha `false` em produção e aplique migrações explicitamente via `db migrate`.
 - `Pluggy__ClientId` e `Pluggy__ClientSecret`: credenciais da aplicação Pluggy.
 - `Pluggy__ItemIdsCsv`: `itemId`s separados por vírgula.
 
 Não compartilhe nem versione o `.env`. As opções de agendamento e telemetria também podem ser ajustadas nesse arquivo.
 
-### 3. Inicie o serviço e faça a primeira sincronização
+### 3. Aplique as migrações e configure o papel `parabellum_worker`
+
+1. Aplique as migrações usando a connection string owner (`Database__DirectConnectionString`):
+
+```bash
+docker compose run --rm worker db migrate
+```
+
+2. Na primeira instalação, habilite o login e defina uma senha forte para o papel `parabellum_worker` (que a migração cria com `NOBYPASSRLS`, permissões apenas de DML e políticas RLS dedicadas):
+
+```sql
+ALTER ROLE parabellum_worker WITH LOGIN PASSWORD 'TROQUE_POR_SENHA_FORTE' NOBYPASSRLS;
+```
+
+3. Use `parabellum_worker` em `Database__ConnectionString` (no Supabase Session Pooler, o usuário tem o formato `parabellum_worker.<PROJECT_REF>`).
+
+### 4. Inicie o serviço e faça a primeira sincronização
 
 ```bash
 docker compose up -d --build

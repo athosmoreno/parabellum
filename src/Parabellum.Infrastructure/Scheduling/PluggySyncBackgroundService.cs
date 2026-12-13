@@ -25,16 +25,7 @@ public sealed class PluggySyncBackgroundService(
             return;
         }
 
-        CronExpression schedule;
-        try
-        {
-            schedule = CronExpression.Parse(options.SyncCron);
-        }
-        catch (CronFormatException ex)
-        {
-            logger.LogError(ex, "Invalid Pluggy:SyncCron expression '{SyncCron}'. Falling back to '0 */6 * * *'.", options.SyncCron);
-            schedule = CronExpression.Parse("0 */6 * * *");
-        }
+        var schedule = CronExpression.Parse(options.SyncCron);
 
         var timeZone = BrazilTime.ResolveTimeZone(telemetryOptions.Value.TimeZoneId);
         logger.LogInformation(

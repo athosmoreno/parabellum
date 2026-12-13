@@ -4,7 +4,8 @@ public static class PostgresHardeningSql
 {
     public const string ApplyViewsFunctionsAndRlsSql = """
         -- 1. Low-egress SQL aggregate views (posted transactions only, excluding internal transfers, bill payments, and non-cashflow accounts)
-        CREATE OR REPLACE VIEW public.v_monthly_cashflow_summary AS
+        CREATE OR REPLACE VIEW public.v_monthly_cashflow_summary
+        WITH (security_invoker = true, security_barrier = true) AS
         SELECT
             to_char(t.business_date, 'YYYY-MM') AS year_month,
             COALESCE(SUM(CASE WHEN t.status = 'posted' AND t.flow_type = 'income' THEN t.signed_amount ELSE 0 END), 0)::numeric(18,2) AS total_income,
@@ -23,7 +24,8 @@ public static class PostgresHardeningSql
         WHERE a.account_type IN ('checking', 'savings', 'credit_card')
         GROUP BY to_char(t.business_date, 'YYYY-MM');
 
-        CREATE OR REPLACE VIEW public.v_monthly_category_spending AS
+        CREATE OR REPLACE VIEW public.v_monthly_category_spending
+        WITH (security_invoker = true, security_barrier = true) AS
         SELECT
             to_char(t.business_date, 'YYYY-MM') AS year_month,
             t.final_category_name AS category_name,
@@ -40,7 +42,8 @@ public static class PostgresHardeningSql
           AND a.account_type IN ('checking', 'savings', 'credit_card')
         GROUP BY to_char(t.business_date, 'YYYY-MM'), t.final_category_name;
 
-        CREATE OR REPLACE VIEW public.v_card_current_cycle AS
+        CREATE OR REPLACE VIEW public.v_card_current_cycle
+        WITH (security_invoker = true, security_barrier = true) AS
         SELECT
             a.id AS account_id,
             COALESCE(NULLIF(a.custom_alias, ''), a.name) AS display_name,
@@ -75,7 +78,8 @@ public static class PostgresHardeningSql
             a.current_balance_close_date,
             a.current_balance_due_date;
 
-        CREATE OR REPLACE VIEW public.v_upcoming_bills AS
+        CREATE OR REPLACE VIEW public.v_upcoming_bills
+        WITH (security_invoker = true, security_barrier = true) AS
         SELECT
             b.id AS bill_id,
             b.account_id,
@@ -109,6 +113,7 @@ public static class PostgresHardeningSql
         $$;
 
         -- 3. Row Level Security (RLS) Deny-All Hardening for Supabase public roles (anon / authenticated)
+        --    and least-privilege runtime role (parabellum_worker) with NOBYPASSRLS
         DO $$
         DECLARE
             tbl record;
@@ -119,6 +124,16 @@ public static class PostgresHardeningSql
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
                 CREATE ROLE authenticated NOLOGIN;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'parabellum_worker') THEN
+                CREATE ROLE parabellum_worker NOLOGIN NOBYPASSRLS;
+            ELSE
+                BEGIN
+                    ALTER ROLE parabellum_worker NOBYPASSRLS;
+                EXCEPTION WHEN insufficient_privilege THEN
+                    -- Managed environments where the migration user lacks CREATEROLE must provision NOBYPASSRLS out-of-band.
+                    NULL;
+                END;
             END IF;
 
             FOR tbl IN
@@ -133,10 +148,35 @@ public static class PostgresHardeningSql
             REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;
             REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon, authenticated;
             REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC, anon, authenticated;
+            REVOKE CREATE ON SCHEMA public FROM PUBLIC, anon, authenticated, parabellum_worker;
 
             ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
             ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
             ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+
+            GRANT USAGE ON SCHEMA public TO parabellum_worker;
+
+            FOR tbl IN
+                SELECT tablename
+                FROM pg_tables
+                WHERE schemaname = 'public'
+                  AND tablename <> '__ef_migrations_history'
+            LOOP
+                EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO parabellum_worker;', tbl.tablename);
+                EXECUTE format('DROP POLICY IF EXISTS parabellum_worker_dml ON public.%I;', tbl.tablename);
+                EXECUTE format('CREATE POLICY parabellum_worker_dml ON public.%I FOR ALL TO parabellum_worker USING (true) WITH CHECK (true);', tbl.tablename);
+            END LOOP;
+
+            IF to_regclass('public.__ef_migrations_history') IS NOT NULL THEN
+                REVOKE ALL ON TABLE public.__ef_migrations_history FROM PUBLIC, anon, authenticated, parabellum_worker;
+            END IF;
+
+            GRANT SELECT ON public.v_monthly_cashflow_summary TO parabellum_worker;
+            GRANT SELECT ON public.v_monthly_category_spending TO parabellum_worker;
+            GRANT SELECT ON public.v_card_current_cycle TO parabellum_worker;
+            GRANT SELECT ON public.v_upcoming_bills TO parabellum_worker;
+            GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO parabellum_worker;
+            GRANT EXECUTE ON FUNCTION public.fn_db_storage_stats() TO parabellum_worker;
         END $$;
         """;
 

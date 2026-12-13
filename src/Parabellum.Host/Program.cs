@@ -36,6 +36,8 @@ if (isCliInvocation)
 }
 
 var dbOptions = host.Services.GetRequiredService<IOptions<DatabaseOptions>>().Value;
+_ = host.Services.GetRequiredService<IOptions<PluggyOptions>>().Value;
+_ = host.Services.GetRequiredService<IOptions<TelemetryOptions>>().Value;
 if (dbOptions.AutoMigrateOnStartup)
 {
     await using var scope = host.Services.CreateAsyncScope();

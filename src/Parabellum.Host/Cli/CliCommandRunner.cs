@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Parabellum.Application.Configuration;
@@ -214,42 +215,59 @@ public sealed class CliCommandRunner(IServiceProvider services)
     private int HandleConfig(string[] subArgs, TextWriter stdout, TextWriter stderr)
     {
         var action = subArgs.Length > 0 ? subArgs[0].Trim().ToLowerInvariant() : "show";
-        var pluggy = services.GetRequiredService<IOptions<PluggyOptions>>().Value;
-        var db = services.GetRequiredService<IOptions<DatabaseOptions>>().Value;
-        var telemetry = services.GetRequiredService<IOptions<TelemetryOptions>>().Value;
-        var items = pluggy.GetDistinctItemIds();
 
         switch (action)
         {
             case "show":
+                var config = services.GetService<IConfiguration>();
+                var pluggyShow = config?.GetSection(PluggyOptions.SectionName).Get<PluggyOptions>()
+                                 ?? services.GetRequiredService<IOptions<PluggyOptions>>().Value;
+                var dbShow = config?.GetSection(DatabaseOptions.SectionName).Get<DatabaseOptions>()
+                             ?? services.GetRequiredService<IOptions<DatabaseOptions>>().Value;
+                var telemetryShow = config?.GetSection(TelemetryOptions.SectionName).Get<TelemetryOptions>()
+                                    ?? services.GetRequiredService<IOptions<TelemetryOptions>>().Value;
+                var items = pluggyShow.GetDistinctItemIds();
+
                 stdout.WriteLine("=== Configuração Ativa (segredos mascarados) ===");
-                stdout.WriteLine($"Fuso horário:               {telemetry.TimeZoneId}");
-                stdout.WriteLine($"Pluggy BaseUrl:             {pluggy.BaseUrl}");
-                stdout.WriteLine($"Pluggy Credenciais:         {(!string.IsNullOrWhiteSpace(pluggy.ClientId) && !string.IsNullOrWhiteSpace(pluggy.ClientSecret) ? "configuradas" : "AUSENTES")}");
+                stdout.WriteLine($"Fuso horário:               {telemetryShow.TimeZoneId}");
+                stdout.WriteLine($"Pluggy BaseUrl:             {pluggyShow.BaseUrl}");
+                stdout.WriteLine($"Pluggy Credenciais:         {(!string.IsNullOrWhiteSpace(pluggyShow.ClientId) && !string.IsNullOrWhiteSpace(pluggyShow.ClientSecret) ? "configuradas" : "AUSENTES")}");
                 stdout.WriteLine($"Pluggy ItemIds ({items.Count}/{PluggyOptions.MeuPluggyMaxConnections}):       {(items.Count == 0 ? "nenhum" : string.Join(", ", items.Select(SensitiveDataRedactor.MaskIdentifier)))}");
-                stdout.WriteLine($"Pluggy Cron Agendado:       {pluggy.SyncCron} (ativo={pluggy.EnableScheduledSync})");
-                stdout.WriteLine($"Janela incremental:         {pluggy.IncrementalLookbackDays} dias");
-                stdout.WriteLine($"Retenção de sync_runs:      {db.SyncRunRetentionDays} dias");
-                stdout.WriteLine($"AutoMigrateOnStartup:       {db.AutoMigrateOnStartup}");
-                stdout.WriteLine($"OTLP Endpoint:              {(string.IsNullOrWhiteSpace(telemetry.OtlpEndpoint) ? "desativado (apenas JSON stdout)" : telemetry.OtlpEndpoint)}");
+                stdout.WriteLine($"Pluggy Cron Agendado:       {pluggyShow.SyncCron} (ativo={pluggyShow.EnableScheduledSync})");
+                stdout.WriteLine($"Janela incremental:         {pluggyShow.IncrementalLookbackDays} dias");
+                stdout.WriteLine($"Retenção de sync_runs:      {dbShow.SyncRunRetentionDays} dias");
+                stdout.WriteLine($"AutoMigrateOnStartup:       {dbShow.AutoMigrateOnStartup}");
+                stdout.WriteLine($"OTLP Endpoint:              {(string.IsNullOrWhiteSpace(telemetryShow.OtlpEndpoint) ? "desativado (apenas JSON stdout)" : telemetryShow.OtlpEndpoint)}");
                 return CliExitCodes.Success;
 
             case "validate":
-                if (string.IsNullOrWhiteSpace(db.ConnectionString))
+                var failures = new List<string>();
+                var db = ResolveOrCollectFailures<DatabaseOptions>(failures);
+                var pluggy = ResolveOrCollectFailures<PluggyOptions>(failures);
+                _ = ResolveOrCollectFailures<TelemetryOptions>(failures);
+
+                if (db is not null && string.IsNullOrWhiteSpace(db.ConnectionString))
                 {
-                    stderr.WriteLine("Configuração inválida: Database__ConnectionString não informada.");
-                    return CliExitCodes.InvalidArgumentsOrConfiguration;
+                    failures.Add("Database:ConnectionString não informada.");
                 }
 
-                if (string.IsNullOrWhiteSpace(pluggy.ClientId) || string.IsNullOrWhiteSpace(pluggy.ClientSecret))
+                if (pluggy is not null)
                 {
-                    stderr.WriteLine("Configuração inválida: Pluggy__ClientId e Pluggy__ClientSecret são obrigatórios.");
-                    return CliExitCodes.InvalidArgumentsOrConfiguration;
+                    if (string.IsNullOrWhiteSpace(pluggy.ClientId) || string.IsNullOrWhiteSpace(pluggy.ClientSecret))
+                    {
+                        failures.Add("Pluggy:ClientId e Pluggy:ClientSecret são obrigatórios.");
+                    }
+
+                    var validatedItems = pluggy.GetDistinctItemIds();
+                    if (validatedItems.Count is 0 or > PluggyOptions.MeuPluggyMaxConnections)
+                    {
+                        failures.Add($"Informe entre 1 e {PluggyOptions.MeuPluggyMaxConnections} itemIds do Meu Pluggy.");
+                    }
                 }
 
-                if (items.Count is 0 or > PluggyOptions.MeuPluggyMaxConnections)
+                if (failures.Count > 0)
                 {
-                    stderr.WriteLine($"Configuração inválida: informe entre 1 e {PluggyOptions.MeuPluggyMaxConnections} itemIds do Meu Pluggy.");
+                    stderr.WriteLine($"Configuração inválida: {SensitiveDataRedactor.Redact(string.Join("; ", failures.Distinct(StringComparer.Ordinal)))}");
                     return CliExitCodes.InvalidArgumentsOrConfiguration;
                 }
 
@@ -259,6 +277,19 @@ public sealed class CliCommandRunner(IServiceProvider services)
             default:
                 stderr.WriteLine("Uso esperado: config show | config validate");
                 return CliExitCodes.InvalidArgumentsOrConfiguration;
+        }
+    }
+
+    private T? ResolveOrCollectFailures<T>(List<string> failures) where T : class
+    {
+        try
+        {
+            return services.GetRequiredService<IOptions<T>>().Value;
+        }
+        catch (OptionsValidationException ex)
+        {
+            failures.AddRange(ex.Failures);
+            return null;
         }
     }
 
