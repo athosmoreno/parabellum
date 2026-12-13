@@ -1,0 +1,56 @@
+{
+  "results": [
+    {
+      "id": "tx-card-ifood-pending",
+      "accountId": "acc-card-001",
+      "date": "2026-12-11",
+      "description": "IFD*IFOOD BR",
+      "amount": 68.90,
+      "currencyCode": "BRL",
+      "category": "Eating out",
+      "type": "DEBIT",
+      "status": "PENDING",
+      "merchant": {
+        "name": "iFood"
+      },
+      "creditCardMetadata": {
+        "billId": "bill-2026-12"
+      }
+    },
+    {
+      "id": "tx-card-installment-01",
+      "accountId": "acc-card-001",
+      "date": "2026-12-08",
+      "description": "AMAZON BR PARC 03/10",
+      "amount": 299.90,
+      "currencyCode": "BRL",
+      "category": "Shopping",
+      "type": "DEBIT",
+      "status": "POSTED",
+      "merchant": {
+        "name": "Amazon"
+      },
+      "creditCardMetadata": {
+        "installmentNumber": 3,
+        "totalInstallments": 10,
+        "billId": "bill-2026-12",
+        "purchaseDate": "2026-10-08T15:00:00.000Z"
+      }
+    },
+    {
+      "id": "tx-card-payment-nov",
+      "accountId": "acc-card-001",
+      "date": "2026-11-24",
+      "description": "PAGAMENTO FATURA RECEBIDO",
+      "amount": -2500.00,
+      "currencyCode": "BRL",
+      "category": "Credit card payment",
+      "type": "CREDIT",
+      "status": "POSTED",
+      "creditCardMetadata": {
+        "billId": "bill-2026-11"
+      }
+    }
+  ],
+  "next": null
+}

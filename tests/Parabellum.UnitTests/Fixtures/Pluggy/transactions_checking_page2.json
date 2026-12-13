@@ -1,0 +1,20 @@
+{
+  "results": [
+    {
+      "id": "tx-chk-pix-market-02",
+      "accountId": "acc-checking-001",
+      "date": "2026-12-10T18:40:00.000Z",
+      "description": "PIX ENVIADO SUPERMERCADO CENTRAL",
+      "amount": -320.45,
+      "currencyCode": "BRL",
+      "category": "Groceries",
+      "type": "DEBIT",
+      "status": "POSTED",
+      "merchant": {
+        "name": "Supermercado Central",
+        "businessName": "SUPERMERCADO CENTRAL LTDA"
+      }
+    }
+  ],
+  "next": null
+}

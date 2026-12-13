@@ -1,0 +1,44 @@
+{
+  "page": 1,
+  "total": 2,
+  "totalPages": 1,
+  "results": [
+    {
+      "id": "acc-checking-001",
+      "itemId": "a0922d6f-2007-4169-a181-b961500608db",
+      "type": "BANK",
+      "subtype": "CHECKING_ACCOUNT",
+      "number": "00012345-6",
+      "name": "Conta Corrente",
+      "marketingName": "NuConta",
+      "balance": 4250.75,
+      "taxNumber": "123.456.789-00",
+      "owner": "USUARIO TESTE",
+      "currencyCode": "BRL",
+      "creditData": null
+    },
+    {
+      "id": "acc-card-001",
+      "itemId": "a0922d6f-2007-4169-a181-b961500608db",
+      "type": "CREDIT",
+      "subtype": "CREDIT_CARD",
+      "number": "xxxx8670",
+      "name": "Ultravioleta Mastercard",
+      "marketingName": "Nubank Ultravioleta",
+      "balance": 1845.80,
+      "taxNumber": "123.456.789-00",
+      "owner": "USUARIO TESTE",
+      "currencyCode": "BRL",
+      "creditData": {
+        "level": "BLACK",
+        "brand": "MASTERCARD",
+        "balanceCloseDate": "2026-12-18",
+        "balanceDueDate": "2026-12-25",
+        "availableCreditLimit": 18154.20,
+        "creditLimit": 20000.00,
+        "minimumPayment": 276.87,
+        "status": "ACTIVE"
+      }
+    }
+  ]
+}

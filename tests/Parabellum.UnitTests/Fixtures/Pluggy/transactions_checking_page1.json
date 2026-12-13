@@ -1,0 +1,27 @@
+{
+  "results": [
+    {
+      "id": "tx-chk-salary-01",
+      "accountId": "acc-checking-001",
+      "date": "2026-12-05",
+      "description": "CREDITO SALARIO EMPRESA LTDA",
+      "amount": 12500.00,
+      "currencyCode": "BRL",
+      "category": "Salary",
+      "type": "CREDIT",
+      "status": "POSTED"
+    },
+    {
+      "id": "tx-chk-billpay-01",
+      "accountId": "acc-checking-001",
+      "date": "2026-11-24",
+      "description": "PAGAMENTO FATURA CARTAO NUBANK",
+      "amount": -2500.00,
+      "currencyCode": "BRL",
+      "category": "Credit card payment",
+      "type": "DEBIT",
+      "status": "POSTED"
+    }
+  ],
+  "next": "?accountId=acc-checking-001&after=cursor_page_2_opaque"
+}

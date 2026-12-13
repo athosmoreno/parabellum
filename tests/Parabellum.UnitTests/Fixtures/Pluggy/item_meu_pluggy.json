@@ -1,0 +1,12 @@
+{
+  "id": "a0922d6f-2007-4169-a181-b961500608db",
+  "connector": {
+    "id": 201,
+    "name": "Nubank (MeuPluggy)"
+  },
+  "status": "UPDATED",
+  "executionStatus": "SUCCESS",
+  "lastUpdatedAt": "2026-12-12T09:15:00.000Z",
+  "consentExpiresAt": "2027-11-15T12:00:00.000Z",
+  "error": null
+}

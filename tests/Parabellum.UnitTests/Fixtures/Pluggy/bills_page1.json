@@ -1,0 +1,23 @@
+{
+  "page": 1,
+  "total": 2,
+  "totalPages": 1,
+  "results": [
+    {
+      "id": "bill-2026-11",
+      "dueDate": "2026-11-25T00:00:00",
+      "billClosingDate": "2026-11-18T00:00:00",
+      "totalAmount": 2500.00,
+      "totalAmountCurrencyCode": "BRL",
+      "minimumPaymentAmount": 375.00
+    },
+    {
+      "id": "bill-2026-12",
+      "dueDate": "2026-12-25T00:00:00",
+      "billClosingDate": "2026-12-18T00:00:00",
+      "totalAmount": 1845.80,
+      "totalAmountCurrencyCode": "BRL",
+      "minimumPaymentAmount": 276.87
+    }
+  ]
+}
