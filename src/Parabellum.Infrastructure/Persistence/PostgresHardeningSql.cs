@@ -1,0 +1,140 @@
+namespace Parabellum.Infrastructure.Persistence;
+
+public static class PostgresHardeningSql
+{
+    public const string ApplyViewsFunctionsAndRlsSql = """
+        -- 1. Low-egress SQL aggregate views (excluding internal transfers and credit card bill payments)
+        CREATE OR REPLACE VIEW public.v_monthly_cashflow_summary AS
+        SELECT
+            to_char(t.business_date, 'YYYY-MM') AS year_month,
+            COALESCE(SUM(CASE WHEN t.flow_type = 'income' THEN t.signed_amount ELSE 0 END), 0)::numeric(18,2) AS total_income,
+            COALESCE(SUM(CASE
+                WHEN t.flow_type = 'expense' THEN ABS(t.signed_amount)
+                WHEN t.flow_type = 'refund' THEN -ABS(t.signed_amount)
+                ELSE 0
+            END), 0)::numeric(18,2) AS total_expenses,
+            COUNT(*) FILTER (WHERE t.flow_type IN ('income', 'expense', 'refund')) AS counted_transactions
+        FROM public.transactions t
+        GROUP BY to_char(t.business_date, 'YYYY-MM');
+
+        CREATE OR REPLACE VIEW public.v_monthly_category_spending AS
+        SELECT
+            to_char(t.business_date, 'YYYY-MM') AS year_month,
+            t.final_category_name AS category_name,
+            COALESCE(SUM(CASE
+                WHEN t.flow_type = 'expense' THEN ABS(t.signed_amount)
+                WHEN t.flow_type = 'refund' THEN -ABS(t.signed_amount)
+                ELSE 0
+            END), 0)::numeric(18,2) AS net_spent,
+            COUNT(*) AS transaction_count
+        FROM public.transactions t
+        WHERE t.flow_type IN ('expense', 'refund')
+        GROUP BY to_char(t.business_date, 'YYYY-MM'), t.final_category_name;
+
+        CREATE OR REPLACE VIEW public.v_card_current_cycle AS
+        SELECT
+            a.id AS account_id,
+            COALESCE(NULLIF(a.custom_alias, ''), a.name) AS display_name,
+            a.institution_name,
+            a.last_four_digits,
+            a.balance AS current_balance,
+            a.credit_limit,
+            a.available_credit_limit,
+            a.closing_day,
+            a.due_day,
+            a.current_balance_close_date,
+            a.current_balance_due_date,
+            COALESCE(SUM(CASE
+                WHEN t.flow_type = 'expense' AND t.business_date >= date_trunc('month', CURRENT_DATE)::date THEN ABS(t.signed_amount)
+                WHEN t.flow_type = 'refund' AND t.business_date >= date_trunc('month', CURRENT_DATE)::date THEN -ABS(t.signed_amount)
+                ELSE 0
+            END), 0)::numeric(18,2) AS current_month_spent
+        FROM public.accounts a
+        LEFT JOIN public.transactions t ON t.account_id = a.id
+        WHERE a.account_type = 'credit_card' AND a.is_active = TRUE
+        GROUP BY
+            a.id,
+            a.custom_alias,
+            a.name,
+            a.institution_name,
+            a.last_four_digits,
+            a.balance,
+            a.credit_limit,
+            a.available_credit_limit,
+            a.closing_day,
+            a.due_day,
+            a.current_balance_close_date,
+            a.current_balance_due_date;
+
+        CREATE OR REPLACE VIEW public.v_upcoming_bills AS
+        SELECT
+            b.id AS bill_id,
+            b.account_id,
+            COALESCE(NULLIF(a.custom_alias, ''), a.name) AS card_name,
+            a.institution_name,
+            b.total_amount,
+            b.minimum_payment_amount,
+            b.closing_date,
+            b.due_date,
+            b.status
+        FROM public.bills b
+        INNER JOIN public.accounts a ON a.id = b.account_id
+        WHERE b.status IN ('open', 'closed', 'overdue')
+        ORDER BY b.due_date ASC;
+
+        -- 2. Database size monitoring function for Supabase 500 MB Free plan threshold alerts
+        CREATE OR REPLACE FUNCTION public.fn_db_storage_stats()
+        RETURNS TABLE (
+            database_size_bytes bigint,
+            transactions_count bigint,
+            sync_runs_count bigint
+        )
+        LANGUAGE sql
+        SECURITY INVOKER
+        AS $$
+            SELECT
+                pg_database_size(current_database())::bigint AS database_size_bytes,
+                (SELECT COUNT(*) FROM public.transactions)::bigint AS transactions_count,
+                (SELECT COUNT(*) FROM public.sync_runs)::bigint AS sync_runs_count;
+        $$;
+
+        -- 3. Row Level Security (RLS) Deny-All Hardening for Supabase public roles (anon / authenticated)
+        DO $$
+        DECLARE
+            tbl record;
+        BEGIN
+            -- Ensure roles exist in vanilla/Testcontainers PostgreSQL environments as well as Supabase
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+                CREATE ROLE anon NOLOGIN;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+                CREATE ROLE authenticated NOLOGIN;
+            END IF;
+
+            FOR tbl IN
+                SELECT tablename
+                FROM pg_tables
+                WHERE schemaname = 'public'
+            LOOP
+                EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY;', tbl.tablename);
+                EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY;', tbl.tablename);
+            END LOOP;
+
+            REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;
+            REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon, authenticated;
+            REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC, anon, authenticated;
+
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+        END $$;
+        """;
+
+    public const string DropViewsAndFunctionsSql = """
+        DROP FUNCTION IF EXISTS public.fn_db_storage_stats();
+        DROP VIEW IF EXISTS public.v_upcoming_bills;
+        DROP VIEW IF EXISTS public.v_card_current_cycle;
+        DROP VIEW IF EXISTS public.v_monthly_category_spending;
+        DROP VIEW IF EXISTS public.v_monthly_cashflow_summary;
+        """;
+}
