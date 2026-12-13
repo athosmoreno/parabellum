@@ -10,7 +10,7 @@ namespace Parabellum.UnitTests.Scheduling;
 public sealed class PluggySyncBackgroundServiceTests
 {
     [Fact]
-    public async Task StartupCatchUp_RunsWhenLastGoodSyncMissingOrOlderThanThreshold()
+    public async Task StartupCatchUp_RunsWhenLastGoodSyncIsOlderThanThreshold()
     {
         var now = new DateTimeOffset(2026, 12, 13, 18, 0, 0, TimeSpan.Zero);
         var syncService = new SpySyncService();
@@ -25,6 +25,40 @@ public sealed class PluggySyncBackgroundServiceTests
         var request = Assert.Single(syncService.Requests);
         Assert.Equal("startup_catchup", request.TriggerSource);
         Assert.False(request.FullHistory);
+    }
+
+    [Fact]
+    public async Task StartupCatchUp_RunsWhenLastGoodSyncIsMissing()
+    {
+        var now = new DateTimeOffset(2026, 12, 13, 18, 0, 0, TimeSpan.Zero);
+        var syncService = new SpySyncService();
+        var historyReader = new StubHistoryReader(lastGoodUtc: null);
+        var logger = new CapturingLogger<PluggySyncBackgroundService>();
+
+        var service = CreateScheduler(syncService, historyReader, now, logger, thresholdHours: 12);
+        await service.RunStartupCatchUpIfNeededAsync(
+            new PluggyOptions { EnableStartupCatchUp = true, StartupCatchUpThresholdHours = 12 },
+            CancellationToken.None);
+
+        var request = Assert.Single(syncService.Requests);
+        Assert.Equal("startup_catchup", request.TriggerSource);
+    }
+
+    [Fact]
+    public async Task StartupCatchUp_RunsAtThresholdBoundary()
+    {
+        var now = new DateTimeOffset(2026, 12, 13, 18, 0, 0, TimeSpan.Zero);
+        var syncService = new SpySyncService();
+        var historyReader = new StubHistoryReader(now.AddHours(-12));
+        var logger = new CapturingLogger<PluggySyncBackgroundService>();
+
+        var service = CreateScheduler(syncService, historyReader, now, logger, thresholdHours: 12);
+        await service.RunStartupCatchUpIfNeededAsync(
+            new PluggyOptions { EnableStartupCatchUp = true, StartupCatchUpThresholdHours = 12 },
+            CancellationToken.None);
+
+        var request = Assert.Single(syncService.Requests);
+        Assert.Equal("startup_catchup", request.TriggerSource);
     }
 
     [Fact]
