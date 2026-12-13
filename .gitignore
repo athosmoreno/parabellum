@@ -424,3 +424,18 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+
+# Parabellum environment secrets, local overrides & backup exports (NEVER commit real secrets)
+.env
+.env.*
+!.env.example
+appsettings.Development.json
+appsettings.Local.json
+config/*.local.yaml
+config/*.local.json
+data/
+backups/
+*.tar.gz
+*.dump
+*.sql.gz
