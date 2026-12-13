@@ -306,13 +306,15 @@ public sealed class EfCorePluggySyncService(
                 transactionDtos,
                 billMapByPluggyId,
                 fromDate,
+                todayInSaoPaulo,
+                lookbackDays,
                 nowUtc,
                 cancellationToken).ConfigureAwait(false);
 
             counters.TransactionsCreated += txCounters.Created;
             counters.TransactionsUpdated += txCounters.Updated;
 
-            // Update bill paid status when a statement payment credit appears after a bill's closing date
+            // Update bill paid/reverted status using 1:1 payment allocation
             if (billDtos.Count > 0)
             {
                 counters.BillsUpdated += await RefreshPaidBillsFromTransactionsAsync(
@@ -413,7 +415,7 @@ public sealed class EfCorePluggySyncService(
                 dto,
                 account.CurrentBalanceDueDate,
                 account.Balance,
-                hasPaymentAfterClosing: false,
+                hasPaymentMatched: false,
                 todayInSaoPaulo);
 
             if (!existingBills.TryGetValue(dto.Id, out var bill))
@@ -462,25 +464,25 @@ public sealed class EfCorePluggySyncService(
         return (created, updated);
     }
 
-    private static async Task<(int Created, int Updated)> UpsertTransactionsAsync(
+    private async Task<(int Created, int Updated)> UpsertTransactionsAsync(
         ParabellumDbContext db,
         Account account,
         IReadOnlyList<PluggyTransactionDto> incomingDtos,
         Dictionary<string, Bill> billMapByPluggyId,
         DateOnly? windowFromDate,
+        DateOnly todayInSaoPaulo,
+        int lookbackDays,
         DateTimeOffset nowUtc,
         CancellationToken cancellationToken)
     {
-        if (incomingDtos.Count == 0)
-        {
-            return (0, 0);
-        }
-
+        _ = lookbackDays;
         var incomingPluggyIds = incomingDtos
             .Select(x => x.Id)
             .ToHashSet(StringComparer.Ordinal);
 
-        var minLookupDate = (windowFromDate ?? incomingDtos.Min(x => BrazilTime.ToBusinessDate(x.OccurredAt))).AddDays(-5);
+        var minLookupDate = (incomingDtos.Count > 0
+            ? (windowFromDate ?? incomingDtos.Min(x => BrazilTime.ToBusinessDate(x.OccurredAt)))
+            : (windowFromDate ?? todayInSaoPaulo)).AddDays(-5);
 
         var candidateExisting = await db.Transactions
             .Where(x => x.AccountId == account.Id &&
@@ -539,6 +541,8 @@ public sealed class EfCorePluggySyncService(
                 if (target is not null)
                 {
                     unmatchedPendingCandidates.Remove(target);
+                    existingByPluggyId.Remove(target.PluggyTransactionId);
+                    existingByPluggyId[dto.Id] = target;
                 }
             }
 
@@ -590,6 +594,19 @@ public sealed class EfCorePluggySyncService(
             {
                 updated++;
             }
+        }
+
+        // Expire stale pending transactions that vanished from the active Pluggy window past PendingExpirationDays
+        var expirationCutoffDate = todayInSaoPaulo.AddDays(-Math.Max(1, pluggyOptions.Value.PendingExpirationDays));
+        var stalePendings = unmatchedPendingCandidates
+            .Where(p => p.BusinessDate <= expirationCutoffDate &&
+                        (!windowFromDate.HasValue || p.BusinessDate >= windowFromDate.Value))
+            .ToList();
+
+        if (stalePendings.Count > 0)
+        {
+            db.Transactions.RemoveRange(stalePendings);
+            updated += stalePendings.Count;
         }
 
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
@@ -735,7 +752,8 @@ public sealed class EfCorePluggySyncService(
         CancellationToken cancellationToken)
     {
         var bills = await db.Bills
-            .Where(x => x.AccountId == account.Id && x.Status != "open" && x.Status != "paid")
+            .Where(x => x.AccountId == account.Id)
+            .OrderBy(x => x.DueDate)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
@@ -744,25 +762,58 @@ public sealed class EfCorePluggySyncService(
             return 0;
         }
 
-        var billPayments = await db.Transactions
-            .Where(x => x.AccountId == account.Id && x.FlowType == "bill_payment" && x.SignedAmount > 0m)
-            .Select(x => new { x.BusinessDate, x.SignedAmount })
+        var availablePayments = await db.Transactions
+            .Where(x => x.AccountId == account.Id &&
+                        x.Status == "posted" &&
+                        x.FlowType == "bill_payment" &&
+                        x.SignedAmount > 0m)
+            .OrderBy(x => x.BusinessDate)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
+        var consumedPaymentIds = new HashSet<Guid>();
         var updatedCount = 0;
+
         foreach (var bill in bills)
         {
             var paymentWindowStart = bill.ClosingDate ?? bill.DueDate.AddDays(-15);
             var paymentWindowEnd = bill.DueDate.AddDays(20);
+            var matchedAmount = 0m;
 
-            var paidAmount = billPayments
-                .Where(p => p.BusinessDate >= paymentWindowStart && p.BusinessDate <= paymentWindowEnd)
-                .Sum(p => p.SignedAmount);
-
-            if (bill.TotalAmount > 0m && paidAmount >= bill.TotalAmount * 0.95m && paymentWindowStart <= todayInSaoPaulo)
+            // Allocate each payment to at most one bill: prefer explicit BillId links, then window matches.
+            foreach (var payment in availablePayments.Where(p => !consumedPaymentIds.Contains(p.Id)))
             {
-                bill.Status = "paid";
+                var explicitMatch = payment.BillId.HasValue && payment.BillId.Value == bill.Id;
+                var windowMatch = !payment.BillId.HasValue &&
+                                  payment.BusinessDate >= paymentWindowStart &&
+                                  payment.BusinessDate <= paymentWindowEnd;
+
+                if (!explicitMatch && !windowMatch)
+                {
+                    continue;
+                }
+
+                matchedAmount += payment.SignedAmount;
+                consumedPaymentIds.Add(payment.Id);
+
+                if (bill.TotalAmount > 0m && matchedAmount >= bill.TotalAmount * 0.95m)
+                {
+                    break;
+                }
+            }
+
+            var hasPaymentMatched = bill.TotalAmount > 0m && matchedAmount >= bill.TotalAmount * 0.95m;
+            var dto = new PluggyBillDto(bill.PluggyBillId, bill.DueDate, bill.ClosingDate, bill.TotalAmount, bill.CurrencyCode, bill.MinimumPaymentAmount);
+            var recomputedStatus = PluggyRecordMapper.DetermineBillStatus(
+                dto,
+                account.CurrentBalanceDueDate,
+                account.Balance,
+                hasPaymentMatched,
+                todayInSaoPaulo);
+
+            if (!string.Equals(bill.Status, recomputedStatus, StringComparison.Ordinal))
+            {
+                bill.Status = recomputedStatus;
                 bill.UpdatedAtUtc = nowUtc;
                 updatedCount++;
             }
@@ -783,7 +834,7 @@ public sealed class EfCorePluggySyncService(
         CancellationToken cancellationToken)
     {
         var bankAccountIds = await db.Accounts
-            .Where(x => x.AccountType != "credit_card")
+            .Where(x => x.AccountType == "checking" || x.AccountType == "savings")
             .Select(x => x.Id)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -794,8 +845,7 @@ public sealed class EfCorePluggySyncService(
         }
 
         var query = db.Transactions
-            .Where(x => bankAccountIds.Contains(x.AccountId) &&
-                        (x.FlowType == "expense" || x.FlowType == "income"));
+            .Where(x => bankAccountIds.Contains(x.AccountId));
 
         if (fromDate.HasValue)
         {
@@ -803,12 +853,59 @@ public sealed class EfCorePluggySyncService(
             query = query.Where(x => x.BusinessDate >= safeStart);
         }
 
-        var candidates = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
-
-        var outflows = candidates.Where(x => x.SignedAmount < 0m).OrderBy(x => x.BusinessDate).ToList();
-        var availableInflows = candidates.Where(x => x.SignedAmount > 0m).OrderBy(x => x.BusinessDate).ToList();
-
+        var allWindowTx = await query.ToListAsync(cancellationToken).ConfigureAwait(false);
+        var byId = allWindowTx.ToDictionary(x => x.Id);
         var updatedRows = 0;
+
+        // 1. Unpair previously paired transfers if counterpart vanished, changed status/amount/date, or stopped being eligible
+        foreach (var tx in allWindowTx.Where(x => x.PairedTransactionId.HasValue).ToList())
+        {
+            if (!tx.PairedTransactionId.HasValue)
+            {
+                continue;
+            }
+
+            var partnerId = tx.PairedTransactionId.Value;
+            var isValidPair =
+                byId.TryGetValue(partnerId, out var partner) &&
+                partner.PairedTransactionId == tx.Id &&
+                partner.AccountId != tx.AccountId &&
+                string.Equals(tx.Status, "posted", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(partner.Status, "posted", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(tx.FlowType, "internal_transfer", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(partner.FlowType, "internal_transfer", StringComparison.OrdinalIgnoreCase) &&
+                tx.SignedAmount == -partner.SignedAmount &&
+                Math.Abs(tx.BusinessDate.DayNumber - partner.BusinessDate.DayNumber) <= 1;
+
+            if (!isValidPair)
+            {
+                tx.PairedTransactionId = null;
+                tx.FlowType = tx.SignedAmount >= 0m ? "income" : "expense";
+                tx.UpdatedAtUtc = nowUtc;
+                updatedRows++;
+
+                if (byId.TryGetValue(partnerId, out var stalePartner) && stalePartner.PairedTransactionId == tx.Id)
+                {
+                    stalePartner.PairedTransactionId = null;
+                    stalePartner.FlowType = stalePartner.SignedAmount >= 0m ? "income" : "expense";
+                    stalePartner.UpdatedAtUtc = nowUtc;
+                    updatedRows++;
+                }
+            }
+        }
+
+        // 2. Pair posted unpaired legs that both exhibit explicit transfer hints (including one-sided internal_transfer legs)
+        var eligibleUnpaired = allWindowTx
+            .Where(x => !x.PairedTransactionId.HasValue &&
+                        string.Equals(x.Status, "posted", StringComparison.OrdinalIgnoreCase) &&
+                        x.FlowType is "expense" or "income" or "internal_transfer" &&
+                        (string.Equals(x.FlowType, "internal_transfer", StringComparison.OrdinalIgnoreCase) ||
+                         TransactionFingerprint.HasTransferHint(x.OriginalDescription, x.NormalizedMerchant, null)))
+            .ToList();
+
+        var outflows = eligibleUnpaired.Where(x => x.SignedAmount < 0m).OrderBy(x => x.BusinessDate).ToList();
+        var availableInflows = eligibleUnpaired.Where(x => x.SignedAmount > 0m).OrderBy(x => x.BusinessDate).ToList();
+
         foreach (var outflow in outflows)
         {
             var absAmount = Math.Abs(outflow.SignedAmount);
@@ -824,19 +921,23 @@ public sealed class EfCorePluggySyncService(
 
             availableInflows.Remove(matchingInflow);
 
+            outflow.PairedTransactionId = matchingInflow.Id;
             if (!string.Equals(outflow.FlowType, "internal_transfer", StringComparison.Ordinal))
             {
                 outflow.FlowType = "internal_transfer";
-                outflow.UpdatedAtUtc = nowUtc;
-                updatedRows++;
             }
 
+            outflow.UpdatedAtUtc = nowUtc;
+            updatedRows++;
+
+            matchingInflow.PairedTransactionId = outflow.Id;
             if (!string.Equals(matchingInflow.FlowType, "internal_transfer", StringComparison.Ordinal))
             {
                 matchingInflow.FlowType = "internal_transfer";
-                matchingInflow.UpdatedAtUtc = nowUtc;
-                updatedRows++;
             }
+
+            matchingInflow.UpdatedAtUtc = nowUtc;
+            updatedRows++;
         }
 
         if (updatedRows > 0)

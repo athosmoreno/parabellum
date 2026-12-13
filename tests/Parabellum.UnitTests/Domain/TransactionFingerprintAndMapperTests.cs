@@ -72,6 +72,7 @@ public sealed class TransactionFingerprintAndMapperTests
     [InlineData("checking", -2500.00, "PAGAMENTO FATURA CARTAO NUBANK", null, "bill_payment")]
     [InlineData("credit_card", 2500.00, "PAGAMENTO RECEBIDO", null, "bill_payment")]
     [InlineData("credit_card", 45.00, "ESTORNO COMPRA IFOOD", null, "refund")]
+    [InlineData("credit_card", 120.00, "CREDITO LOJA AMAZON", null, "refund")]
     [InlineData("credit_card", -68.90, "IFD*IFOOD BR", null, "expense")]
     [InlineData("checking", 12500.00, "CREDITO SALARIO", null, "income")]
     public void ClassifyInitialFlowType_PreventsDoubleCountingBillPaymentsAndRefunds(
@@ -83,6 +84,63 @@ public sealed class TransactionFingerprintAndMapperTests
     {
         var actual = TransactionFingerprint.ClassifyInitialFlowType(accountType, signedAmount, description, operationType);
         Assert.Equal(expectedFlowType, actual);
+    }
+
+    [Theory]
+    [InlineData("PIX ENVIADO FULANO", null, null, true)]
+    [InlineData("TED RECEBIDA", null, null, true)]
+    [InlineData("CREDITO", "Banco", "SAME_OWNERSHIP_TRANSFER", true)]
+    [InlineData("SALARIO EMPRESA LTDA", "Empresa", null, false)]
+    [InlineData("ALUGUEL APARTAMENTO", "Imobiliaria", null, false)]
+    public void HasTransferHint_RequiresExplicitTransferCue(
+        string description,
+        string? merchant,
+        string? operationType,
+        bool expected)
+    {
+        Assert.Equal(expected, TransactionFingerprint.HasTransferHint(description, merchant, operationType));
+    }
+
+    [Fact]
+    public void DetermineBillStatus_MarksHistoricalBillBeforeActiveCycleAsPaid_EvenWithoutSyncedPayment()
+    {
+        var oldBill = new Parabellum.Application.Pluggy.PluggyBillDto(
+            "bill-old",
+            DueDate: new DateOnly(2026, 10, 25),
+            ClosingDate: new DateOnly(2026, 10, 18),
+            TotalAmount: 1800m,
+            CurrencyCode: "BRL",
+            MinimumPaymentAmount: 270m);
+
+        var status = PluggyRecordMapper.DetermineBillStatus(
+            oldBill,
+            activeAccountDueDate: new DateOnly(2026, 12, 25),
+            currentAccountBalance: 900m,
+            hasPaymentMatched: false,
+            todayInSaoPaulo: new DateOnly(2026, 12, 12));
+
+        Assert.Equal("paid", status);
+    }
+
+    [Fact]
+    public void DetermineBillStatus_MarksCurrentPastDueBillAsOverdue_WhenUnpaid()
+    {
+        var currentBill = new Parabellum.Application.Pluggy.PluggyBillDto(
+            "bill-cur",
+            DueDate: new DateOnly(2026, 12, 10),
+            ClosingDate: new DateOnly(2026, 12, 3),
+            TotalAmount: 1800m,
+            CurrencyCode: "BRL",
+            MinimumPaymentAmount: 270m);
+
+        var status = PluggyRecordMapper.DetermineBillStatus(
+            currentBill,
+            activeAccountDueDate: new DateOnly(2026, 12, 10),
+            currentAccountBalance: 1800m,
+            hasPaymentMatched: false,
+            todayInSaoPaulo: new DateOnly(2026, 12, 12));
+
+        Assert.Equal("overdue", status);
     }
 
     [Fact]

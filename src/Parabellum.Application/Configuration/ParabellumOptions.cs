@@ -35,6 +35,9 @@ public sealed class PluggyOptions
     [Range(7, 365)]
     public int IncrementalLookbackDays { get; set; } = 45;
 
+    [Range(1, 90)]
+    public int PendingExpirationDays { get; set; } = 10;
+
     public string SyncCron { get; set; } = "0 */6 * * *";
     public bool EnableScheduledSync { get; set; } = true;
 

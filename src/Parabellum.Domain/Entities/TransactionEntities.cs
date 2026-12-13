@@ -73,6 +73,7 @@ public sealed class Transaction
     public short? InstallmentTotal { get; set; }
     public Guid? InstallmentGroupId { get; set; }
     public Guid? RecurringSeriesId { get; set; }
+    public Guid? PairedTransactionId { get; set; }
     public bool IsRecurring { get; set; }
     public string? NotionPageId { get; set; }
     public DateTimeOffset CreatedAtUtc { get; set; }

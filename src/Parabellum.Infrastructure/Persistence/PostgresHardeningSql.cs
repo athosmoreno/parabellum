@@ -3,18 +3,24 @@ namespace Parabellum.Infrastructure.Persistence;
 public static class PostgresHardeningSql
 {
     public const string ApplyViewsFunctionsAndRlsSql = """
-        -- 1. Low-egress SQL aggregate views (excluding internal transfers and credit card bill payments)
+        -- 1. Low-egress SQL aggregate views (posted transactions only, excluding internal transfers, bill payments, and non-cashflow accounts)
         CREATE OR REPLACE VIEW public.v_monthly_cashflow_summary AS
         SELECT
             to_char(t.business_date, 'YYYY-MM') AS year_month,
-            COALESCE(SUM(CASE WHEN t.flow_type = 'income' THEN t.signed_amount ELSE 0 END), 0)::numeric(18,2) AS total_income,
+            COALESCE(SUM(CASE WHEN t.status = 'posted' AND t.flow_type = 'income' THEN t.signed_amount ELSE 0 END), 0)::numeric(18,2) AS total_income,
             COALESCE(SUM(CASE
-                WHEN t.flow_type = 'expense' THEN ABS(t.signed_amount)
-                WHEN t.flow_type = 'refund' THEN -ABS(t.signed_amount)
+                WHEN t.status = 'posted' AND t.flow_type = 'expense' THEN ABS(t.signed_amount)
+                WHEN t.status = 'posted' AND t.flow_type = 'refund' THEN -ABS(t.signed_amount)
                 ELSE 0
             END), 0)::numeric(18,2) AS total_expenses,
-            COUNT(*) FILTER (WHERE t.flow_type IN ('income', 'expense', 'refund')) AS counted_transactions
+            COUNT(*) FILTER (WHERE t.status = 'posted' AND t.flow_type IN ('income', 'expense', 'refund')) AS counted_transactions,
+            COALESCE(SUM(CASE
+                WHEN t.status = 'pending' AND t.flow_type = 'expense' THEN ABS(t.signed_amount)
+                ELSE 0
+            END), 0)::numeric(18,2) AS pending_expenses
         FROM public.transactions t
+        INNER JOIN public.accounts a ON a.id = t.account_id
+        WHERE a.account_type IN ('checking', 'savings', 'credit_card')
         GROUP BY to_char(t.business_date, 'YYYY-MM');
 
         CREATE OR REPLACE VIEW public.v_monthly_category_spending AS
@@ -28,7 +34,10 @@ public static class PostgresHardeningSql
             END), 0)::numeric(18,2) AS net_spent,
             COUNT(*) AS transaction_count
         FROM public.transactions t
-        WHERE t.flow_type IN ('expense', 'refund')
+        INNER JOIN public.accounts a ON a.id = t.account_id
+        WHERE t.status = 'posted'
+          AND t.flow_type IN ('expense', 'refund')
+          AND a.account_type IN ('checking', 'savings', 'credit_card')
         GROUP BY to_char(t.business_date, 'YYYY-MM'), t.final_category_name;
 
         CREATE OR REPLACE VIEW public.v_card_current_cycle AS
@@ -45,8 +54,8 @@ public static class PostgresHardeningSql
             a.current_balance_close_date,
             a.current_balance_due_date,
             COALESCE(SUM(CASE
-                WHEN t.flow_type = 'expense' AND t.business_date >= date_trunc('month', CURRENT_DATE)::date THEN ABS(t.signed_amount)
-                WHEN t.flow_type = 'refund' AND t.business_date >= date_trunc('month', CURRENT_DATE)::date THEN -ABS(t.signed_amount)
+                WHEN t.status = 'posted' AND t.flow_type = 'expense' AND t.business_date >= date_trunc('month', CURRENT_DATE)::date THEN ABS(t.signed_amount)
+                WHEN t.status = 'posted' AND t.flow_type = 'refund' AND t.business_date >= date_trunc('month', CURRENT_DATE)::date THEN -ABS(t.signed_amount)
                 ELSE 0
             END), 0)::numeric(18,2) AS current_month_spent
         FROM public.accounts a
@@ -80,6 +89,7 @@ public static class PostgresHardeningSql
         FROM public.bills b
         INNER JOIN public.accounts a ON a.id = b.account_id
         WHERE b.status IN ('open', 'closed', 'overdue')
+          AND (b.status = 'overdue' OR b.due_date >= (CURRENT_DATE - INTERVAL '7 days')::date)
         ORDER BY b.due_date ASC;
 
         -- 2. Database size monitoring function for Supabase 500 MB Free plan threshold alerts

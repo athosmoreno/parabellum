@@ -818,6 +818,10 @@ namespace Parabellum.Infrastructure.Persistence.Migrations
                         .HasColumnType("character varying(512)")
                         .HasColumnName("original_description");
 
+                    b.Property<Guid?>("PairedTransactionId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("paired_transaction_id");
+
                     b.Property<string>("PluggyCategory")
                         .HasMaxLength(160)
                         .HasColumnType("character varying(160)")
@@ -859,6 +863,9 @@ namespace Parabellum.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("FinalCategoryId")
                         .HasDatabaseName("ix_transactions_final_category_id");
+
+                    b.HasIndex("PairedTransactionId")
+                        .HasDatabaseName("ix_transactions_paired_transaction_id");
 
                     b.HasIndex("PluggyTransactionId")
                         .IsUnique()

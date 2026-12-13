@@ -148,6 +148,7 @@ public sealed class ParabellumDbContext(DbContextOptions<ParabellumDbContext> op
         entity.HasIndex(x => x.PluggyTransactionId).IsUnique().HasDatabaseName("ux_transactions_pluggy_tx_id");
         entity.HasIndex(x => new { x.AccountId, x.DedupHash, x.BusinessDate }).HasDatabaseName("ix_transactions_account_dedup_date");
         entity.HasIndex(x => x.BusinessDate).HasDatabaseName("ix_transactions_business_date");
+        entity.HasIndex(x => x.PairedTransactionId).HasDatabaseName("ix_transactions_paired_transaction_id");
 
         entity.HasOne(x => x.Account)
             .WithMany(x => x.Transactions)

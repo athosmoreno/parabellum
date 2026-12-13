@@ -93,9 +93,14 @@ public static partial class TransactionFingerprint
         {
             if (signedAmount > 0m)
             {
-                return RefundDescriptionRegex().IsMatch(normalizedUpper)
-                    ? "refund"
-                    : "bill_payment";
+                if (CardPaymentCreditDescriptionRegex().IsMatch(normalizedUpper))
+                {
+                    return "bill_payment";
+                }
+
+                // Credits on credit cards without explicit bill-payment cues are treated as refunds
+                // so they offset card spending rather than silently hiding as bill payments.
+                return "refund";
             }
 
             return "expense";
@@ -108,6 +113,31 @@ public static partial class TransactionFingerprint
         }
 
         return signedAmount >= 0m ? "income" : "expense";
+    }
+
+    public static bool HasTransferHint(string? rawDescription, string? normalizedMerchant, string? operationType)
+    {
+        if (!string.IsNullOrWhiteSpace(operationType))
+        {
+            var op = operationType.ToUpperInvariant();
+            if (op.Contains("TRANSFER", StringComparison.Ordinal) ||
+                op.Contains("PIX", StringComparison.Ordinal) ||
+                op.Contains("TED", StringComparison.Ordinal) ||
+                op.Contains("DOC", StringComparison.Ordinal) ||
+                op.Contains("SAME_OWNERSHIP", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        var descUpper = NormalizeForHash(rawDescription ?? string.Empty);
+        if (TransferHintDescriptionRegex().IsMatch(descUpper))
+        {
+            return true;
+        }
+
+        var merchantUpper = NormalizeForHash(normalizedMerchant ?? string.Empty);
+        return TransferHintDescriptionRegex().IsMatch(merchantUpper);
     }
 
     private static bool TryParseValidInstallmentPair(string rawCurrent, string rawTotal, out short current, out short total)
@@ -166,8 +196,11 @@ public static partial class TransactionFingerprint
     [GeneratedRegex(@"(?i)\b(PAGAMENTO\s+(?:DE\s+)?FATURA|PAGTO\s+FATURA|PAGTO\s+CARTAO|FATURA\s+CARTAO|DEB\s+AUT\s+FATURA|PGTO\s+DEBITO\s+CONTA\s+CARTAO)\b", RegexOptions.CultureInvariant)]
     private static partial Regex BillPaymentDescriptionRegex();
 
-    [GeneratedRegex(@"(?i)\b(ESTORNO|REEMBOLSO|REFUND|CANCELAMENTO|CREDITO\s+CONFIANCA|CHARGEBACK)\b", RegexOptions.CultureInvariant)]
-    private static partial Regex RefundDescriptionRegex();
+    [GeneratedRegex(@"(?i)\b(PAGAMENTO|PAGTO|PGTO|PAYMENT|DEBITO\s+AUTOMATICO)\b", RegexOptions.CultureInvariant)]
+    private static partial Regex CardPaymentCreditDescriptionRegex();
+
+    [GeneratedRegex(@"(?i)\b(TRANSFERENCIA|TRANSFER|TRANSF|PIX|TED|DOC|MESMA\s+TITULARIDADE|CONTA\s+PROPRIA)\b", RegexOptions.CultureInvariant)]
+    private static partial Regex TransferHintDescriptionRegex();
 
     [GeneratedRegex(@"[^A-Z0-9]+", RegexOptions.CultureInvariant)]
     private static partial Regex NonAlphaNumericRegex();

@@ -60,7 +60,7 @@ public static class PluggyRecordMapper
         PluggyBillDto bill,
         DateOnly? activeAccountDueDate,
         decimal currentAccountBalance,
-        bool hasPaymentAfterClosing,
+        bool hasPaymentMatched,
         DateOnly todayInSaoPaulo)
     {
         if (bill.ClosingDate.HasValue && bill.ClosingDate.Value > todayInSaoPaulo)
@@ -73,7 +73,7 @@ public static class PluggyRecordMapper
             return "open";
         }
 
-        if (bill.TotalAmount <= 0m || hasPaymentAfterClosing)
+        if (bill.TotalAmount <= 0m || hasPaymentMatched)
         {
             return "paid";
         }
@@ -84,12 +84,23 @@ public static class PluggyRecordMapper
         }
 
         // Only mark past-due bills as overdue if they correspond to the active unpaid card cycle;
-        // older historical statements retain their original statement total in Pluggy after payment.
-        if (activeAccountDueDate.HasValue &&
-            bill.DueDate == activeAccountDueDate.Value &&
-            currentAccountBalance > 0m)
+        // historical statements older than the active due date retain their original statement total in Pluggy after payment.
+        if (activeAccountDueDate.HasValue)
         {
-            return "overdue";
+            if (bill.DueDate == activeAccountDueDate.Value && currentAccountBalance > 0m)
+            {
+                return "overdue";
+            }
+
+            if (bill.DueDate < activeAccountDueDate.Value)
+            {
+                return "paid";
+            }
+        }
+
+        if (bill.DueDate < todayInSaoPaulo.AddDays(-15))
+        {
+            return "paid";
         }
 
         return "closed";
