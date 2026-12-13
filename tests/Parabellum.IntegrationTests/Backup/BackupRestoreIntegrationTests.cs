@@ -275,7 +275,21 @@ public sealed class BackupRestoreIntegrationTests
                     CreateNoWindow = true
                 });
 
-                if (proc is null || !proc.WaitForExit(2000))
+                if (proc is null)
+                {
+                    return false;
+                }
+
+                var output = proc.StandardOutput.ReadToEnd();
+                if (!proc.WaitForExit(2000) || proc.ExitCode != 0)
+                {
+                    return false;
+                }
+
+                // Match container major version (postgres:16-alpine) because pg_dump 17+ emits
+                // server GUCs (e.g. transaction_timeout) rejected by PostgreSQL 16 during restore.
+                if (string.Equals(tool, "pg_dump", StringComparison.Ordinal) &&
+                    !output.Contains(" 16.", StringComparison.Ordinal))
                 {
                     return false;
                 }
