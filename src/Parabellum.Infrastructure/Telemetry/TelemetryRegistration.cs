@@ -19,6 +19,8 @@ public static class TelemetryRegistration
 {
     public static IHostApplicationBuilder AddParabellumTelemetry(this IHostApplicationBuilder builder)
     {
+        ParabellumDiagnostics.ConfigureTimeProvider(TimeProvider.System);
+
         var telemetryOptions = builder.Configuration
             .GetSection(TelemetryOptions.SectionName)
             .Get<TelemetryOptions>() ?? new TelemetryOptions();
@@ -50,6 +52,7 @@ public static class TelemetryRegistration
             {
                 tracing
                     .AddSource(ParabellumDiagnostics.InstrumentationName)
+                    .AddSource("Npgsql")
                     .AddHttpClientInstrumentation(http =>
                     {
                         http.RecordException = false;

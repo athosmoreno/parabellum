@@ -2,6 +2,7 @@ using System.Globalization;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Parabellum.Application.Backup;
 using Parabellum.Application.Configuration;
 using Parabellum.Application.Sync;
 using Parabellum.Domain.Services;
@@ -49,7 +50,8 @@ public sealed class CliCommandRunner(IServiceProvider services)
                 "status" => await HandleStatusAsync(stdout, cancellationToken).ConfigureAwait(false),
                 "db" => await HandleDatabaseAsync(args[1..], stdout, stderr, cancellationToken).ConfigureAwait(false),
                 "config" => HandleConfig(args[1..], stdout, stderr),
-                "notion" or "telegram" or "report" or "rules" or "backup" => HandleUpcomingPhaseStub(primary, args[1..], stdout),
+                "backup" => await HandleBackupAsync(args[1..], stdout, stderr, cancellationToken).ConfigureAwait(false),
+                "notion" or "telegram" or "report" or "rules" => HandleUpcomingPhaseStub(primary, args[1..], stdout),
                 _ => HandleUnknownCommand(primary, stdout, stderr)
             };
         }
@@ -212,6 +214,64 @@ public sealed class CliCommandRunner(IServiceProvider services)
         return CliExitCodes.InvalidArgumentsOrConfiguration;
     }
 
+    private async Task<int> HandleBackupAsync(
+        string[] subArgs,
+        TextWriter stdout,
+        TextWriter stderr,
+        CancellationToken cancellationToken)
+    {
+        string? outputPath = null;
+        string? recipient = null;
+        string? toolOverride = null;
+
+        for (var i = 0; i < subArgs.Length; i++)
+        {
+            var arg = subArgs[i].Trim();
+            switch (arg.ToLowerInvariant())
+            {
+                case "--output" or "-o":
+                    if (i + 1 >= subArgs.Length || string.IsNullOrWhiteSpace(subArgs[i + 1]))
+                    {
+                        await stderr.WriteLineAsync("Uso esperado: backup [--output <caminho>] [--recipient <chave-age>] [--gpg]").ConfigureAwait(false);
+                        return CliExitCodes.InvalidArgumentsOrConfiguration;
+                    }
+
+                    outputPath = subArgs[++i];
+                    break;
+                case "--recipient" or "-r":
+                    if (i + 1 >= subArgs.Length || string.IsNullOrWhiteSpace(subArgs[i + 1]))
+                    {
+                        await stderr.WriteLineAsync("Uso esperado: backup [--output <caminho>] [--recipient <chave-age>] [--gpg]").ConfigureAwait(false);
+                        return CliExitCodes.InvalidArgumentsOrConfiguration;
+                    }
+
+                    recipient = subArgs[++i];
+                    break;
+                case "--gpg":
+                    toolOverride = "gpg";
+                    break;
+                default:
+                    await stderr.WriteLineAsync($"Opção desconhecida para 'backup': {arg}").ConfigureAwait(false);
+                    return CliExitCodes.InvalidArgumentsOrConfiguration;
+            }
+        }
+
+        await using var scope = services.CreateAsyncScope();
+        var backupService = scope.ServiceProvider.GetRequiredService<IDatabaseBackupService>();
+        var result = await backupService.CreateBackupAsync(
+            new BackupRequest(outputPath, recipient, toolOverride),
+            cancellationToken).ConfigureAwait(false);
+
+        var createdSp = BrazilTime.ToSaoPaulo(result.CreatedAtUtc);
+        await stdout.WriteLineAsync("=== Backup Lógico Criptografado Concluído ===").ConfigureAwait(false);
+        await stdout.WriteLineAsync($"Arquivo:        {result.FilePath}").ConfigureAwait(false);
+        await stdout.WriteLineAsync($"Ferramenta:     {result.EncryptionTool}").ConfigureAwait(false);
+        await stdout.WriteLineAsync($"Tamanho:        {result.SizeBytes} bytes").ConfigureAwait(false);
+        await stdout.WriteLineAsync($"SHA-256:        {result.Sha256Hex}").ConfigureAwait(false);
+        await stdout.WriteLineAsync($"Gerado em (SP): {createdSp:dd/MM/yyyy HH:mm:ss zzz}").ConfigureAwait(false);
+        return CliExitCodes.Success;
+    }
+
     private int HandleConfig(string[] subArgs, TextWriter stdout, TextWriter stderr)
     {
         var action = subArgs.Length > 0 ? subArgs[0].Trim().ToLowerInvariant() : "show";
@@ -226,6 +286,8 @@ public sealed class CliCommandRunner(IServiceProvider services)
                              ?? services.GetRequiredService<IOptions<DatabaseOptions>>().Value;
                 var telemetryShow = config?.GetSection(TelemetryOptions.SectionName).Get<TelemetryOptions>()
                                     ?? services.GetRequiredService<IOptions<TelemetryOptions>>().Value;
+                var backupShow = config?.GetSection(BackupOptions.SectionName).Get<BackupOptions>()
+                                 ?? new BackupOptions();
                 var items = pluggyShow.GetDistinctItemIds();
 
                 stdout.WriteLine("=== Configuração Ativa (segredos mascarados) ===");
@@ -237,6 +299,7 @@ public sealed class CliCommandRunner(IServiceProvider services)
                 stdout.WriteLine($"Janela incremental:         {pluggyShow.IncrementalLookbackDays} dias");
                 stdout.WriteLine($"Retenção de sync_runs:      {dbShow.SyncRunRetentionDays} dias");
                 stdout.WriteLine($"AutoMigrateOnStartup:       {dbShow.AutoMigrateOnStartup}");
+                stdout.WriteLine($"Backup (ferramenta/dir):    {backupShow.EncryptionTool} -> {backupShow.OutputDirectory}");
                 stdout.WriteLine($"OTLP Endpoint:              {(string.IsNullOrWhiteSpace(telemetryShow.OtlpEndpoint) ? "desativado (apenas JSON stdout)" : telemetryShow.OtlpEndpoint)}");
                 return CliExitCodes.Success;
 
@@ -323,6 +386,7 @@ public sealed class CliCommandRunner(IServiceProvider services)
         writer.WriteLine("  dotnet Parabellum.Host.dll sync --full       Importa todo o histórico disponível das contas");
         writer.WriteLine("  dotnet Parabellum.Host.dll sync --no-migrate Pula AutoMigrateOnStartup nesta execução");
         writer.WriteLine("  dotnet Parabellum.Host.dll status          Exibe saúde das conexões, consentimento e uso do banco");
+        writer.WriteLine("  dotnet Parabellum.Host.dll backup          Gera dump lógico comprimido e criptografado (age/GPG)");
         writer.WriteLine("  dotnet Parabellum.Host.dll config show     Exibe configurações ativas (sem segredos)");
         writer.WriteLine("  dotnet Parabellum.Host.dll config validate Valida variáveis obrigatórias para produção");
     }

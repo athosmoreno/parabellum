@@ -20,9 +20,17 @@ services:
         max-file: "3"
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     read_only: true
     tmpfs:
       - /tmp:size=32m,noexec,nosuid,nodev
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/parabellum-heartbeat && [ $(( $(date +%s) - $(stat -c %Y /tmp/parabellum-heartbeat) )) -lt 180 ]"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     networks:
       - parabellum_internal
 
@@ -30,7 +38,7 @@ services:
   # Start with: docker compose --profile observability up -d
   # Bound exclusively to 127.0.0.1:5080 — access only via SSH tunnel or Tailscale, NEVER expose publicly.
   openobserve:
-    image: public.ecr.aws/zinclabs/openobserve:latest
+    image: public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e
     container_name: parabellum-openobserve
     profiles:
       - observability
@@ -40,7 +48,7 @@ services:
     environment:
       TZ: America/Sao_Paulo
       ZO_ROOT_USER_EMAIL: ${OPENOBSERVE_ROOT_EMAIL:-admin@parabellum.local}
-      ZO_ROOT_USER_PASSWORD: ${OPENOBSERVE_ROOT_PASSWORD:-change-me-before-enabling}
+      ZO_ROOT_USER_PASSWORD: ${OPENOBSERVE_ROOT_PASSWORD:?OPENOBSERVE_ROOT_PASSWORD must be set before enabling the observability profile}
       ZO_DATA_DIR: /data
       ZO_COMPACT_DATA_RETENTION_DAYS: "30"
       ZO_TELEMETRY: "false"
@@ -53,6 +61,11 @@ services:
         max-file: "2"
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
     networks:
       - parabellum_internal
 

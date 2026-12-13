@@ -4,6 +4,7 @@ using Microsoft.Extensions.Options;
 using Parabellum.Application.Configuration;
 using Parabellum.Application.Pluggy;
 using Parabellum.Application.Sync;
+using Parabellum.IntegrationTests.Persistence;
 using Parabellum.Infrastructure.Persistence;
 using Parabellum.Infrastructure.Sync;
 using Testcontainers.PostgreSql;
@@ -13,7 +14,7 @@ namespace Parabellum.IntegrationTests.Sync;
 
 public sealed class PostgresAdvisoryLockIntegrationTests
 {
-    [Fact]
+    [PostgresFact]
     [Trait("Category", "Integration")]
     public async Task TwoIndependentSyncServices_EnforcePostgresAdvisoryLockContention_AndReleaseCleanly()
     {

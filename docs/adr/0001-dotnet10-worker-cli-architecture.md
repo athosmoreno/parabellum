@@ -19,11 +19,11 @@ We also evaluated running the entire workload on Supabase Edge Functions (Deno/T
 
 1. **Runtime:** Target **.NET 10 LTS** (`net10.0`, supported through November 2028) using `Microsoft.Extensions.Hosting`.
 2. **Dual-Mode Single Executable (`Parabellum.Host`):**
-   - Invoked with **no arguments**, `Parabellum.Host` starts the long-running `IHost` running `BackgroundService` loops (scheduled sync, Telegram long-polling bot, daily summary scheduler, alert monitor, and periodic backup exporter).
-   - Invoked **with CLI arguments**, `Parabellum.Host` executes `System.CommandLine` administrative subcommands against the exact same DI container, configuration validation, and logging/telemetry pipeline, then exits with standard POSIX exit codes (`0` success, `1` runtime failure, `2` invalid configuration).
-3. **In-Process Timezone-Aware Scheduling:**
-   - Use `Cronos` + `PeriodicTimer` evaluated explicitly against `TimeZoneInfo.FindSystemTimeZoneById("America/Sao_Paulo")` rather than Quartz.NET or `pg_cron` + Edge Functions.
-   - Execution durability and deduplication are persisted in domain audit tables (`sync_runs` and `daily_summaries`) rather than 11 framework-specific Quartz tables.
+   - Invoked with **no arguments**, `Parabellum.Host` starts the long-running `IHost` running `BackgroundService` loops (`PluggySyncBackgroundService` with startup catch-up, `WorkerHeartbeatService`, and in future phases Telegram long-polling bot, daily summary scheduler, and alert monitor).
+   - Invoked **with CLI arguments**, `Parabellum.Host` executes the zero-dependency `CliCommandRunner` subcommand dispatcher against the exact same DI container, fail-fast configuration validation, and logging/telemetry pipeline, then exits with explicit POSIX exit codes (`0` success, `1` runtime failure, `2` invalid configuration/arguments, `3` PostgreSQL/process lock contended, `4` partial synchronization).
+3. **In-Process Timezone-Aware Scheduling & Startup Catch-Up:**
+   - Use `Cronos` evaluated explicitly against `BrazilTime.ResolveTimeZone` (`America/Sao_Paulo`) with `TimeProvider`-backed delays (`Task.Delay(..., timeProvider, ...)`), `PeriodicTimer` for container health heartbeats, and startup catch-up checks when the last `succeeded` `sync_runs` entry exceeds `Pluggy:StartupCatchUpThresholdHours` (default `12h`), rather than Quartz.NET or `pg_cron` + Edge Functions.
+   - Execution durability, cross-process coordination (`pg_try_advisory_lock`), and deduplication are persisted in PostgreSQL (`sync_runs` and `daily_summaries`) rather than 11 framework-specific Quartz tables.
 4. **No Open Inbound Ports by Default:**
    - Outbound long polling is used for Telegram and scheduled polling is used for Meu Pluggy (which refreshes once every 24 hours on Pluggy's side). No inbound HTTP listener is bound unless an optional health or webhook endpoint is explicitly enabled.
 

@@ -5,10 +5,12 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Http.Resilience;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Parabellum.Application.Backup;
 using Parabellum.Application.Configuration;
 using Parabellum.Application.Pluggy;
 using Parabellum.Application.Sync;
 using Parabellum.Domain.Services;
+using Parabellum.Infrastructure.Backup;
 using Parabellum.Infrastructure.Configuration;
 using Parabellum.Infrastructure.Persistence;
 using Parabellum.Infrastructure.Pluggy;
@@ -81,9 +83,15 @@ public static class DependencyInjection
             .ValidateDataAnnotations()
             .ValidateOnStart();
 
+        services.AddOptions<BackupOptions>()
+            .Bind(configuration.GetSection(BackupOptions.SectionName));
+
         services.AddSingleton<IValidateOptions<DatabaseOptions>, DatabaseOptionsValidator>();
         services.AddSingleton<IValidateOptions<PluggyOptions>, PluggyOptionsValidator>();
         services.AddSingleton<IValidateOptions<TelemetryOptions>, TelemetryOptionsValidator>();
+
+        services.AddSingleton<IExternalProcessRunner, SystemProcessRunner>();
+        services.AddScoped<IDatabaseBackupService, PostgresBackupService>();
 
         services.AddDbContextFactory<ParabellumDbContext>((sp, optionsBuilder) =>
         {
@@ -96,6 +104,7 @@ public static class DependencyInjection
         });
 
         services.AddScoped<IDatabaseMigrationRunner, EfCoreDatabaseMigrationRunner>();
+        services.AddSingleton<ISyncRunHistoryReader, EfCoreSyncRunHistoryReader>();
         services.AddSingleton<IPluggySyncService, EfCorePluggySyncService>();
         services.AddScoped<ISystemStatusService, EfCoreSystemStatusService>();
 
@@ -139,6 +148,7 @@ public static class DependencyInjection
 
         if (registerBackgroundWorkers)
         {
+            services.AddHostedService<WorkerHeartbeatService>();
             services.AddHostedService<PluggySyncBackgroundService>();
         }
 

@@ -1,0 +1,31 @@
+# Version control & CI
+.git
+.gitignore
+.github
+
+# Local environment secrets (preserve .env.example)
+.env
+.env.*
+!.env.example
+
+# Local runtime data, backups & logs
+backups/
+data/
+*.log
+
+# Build outputs
+**/bin/
+**/obj/
+
+# Tests & documentation (not needed in runtime image)
+tests/
+docs/
+
+# IDE / OS metadata
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+.DS_Store

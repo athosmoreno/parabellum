@@ -6,14 +6,16 @@ O serviço é desenvolvido em **.NET 10** como worker e CLI no mesmo executável
 
 ## O que funciona hoje
 
-- Importação de contas, cartões, faturas e transações do Meu Pluggy.
-- Sincronização manual e agendada, com deduplicação e atualização de transações pendentes.
-- PostgreSQL com migrações do Entity Framework Core, views de consulta e RLS restritiva para os papéis públicos `anon` e `authenticated`.
-- CLI para sincronizar, consultar status, validar configuração e aplicar migrações.
-- Logs JSON com mascaramento de dados sensíveis; exportação OTLP opcional.
-- Imagem Docker executada como usuário não-root.
+- Importação de contas, cartões, faturas e transações do Meu Pluggy, com watermark de histórico inicial por conta e detecção explícita de paginação truncada.
+- Sincronização manual, agendada e de catch-up na subida, com lock distribuído (`pg_try_advisory_lock`), contexto EF Core isolado por item, deduplicação e expiração de pendências.
+- PostgreSQL com migrações do Entity Framework Core, views com `security_invoker=true` / `security_barrier=true`, RLS restritiva para `anon`/`authenticated` e papel dedicado de menor privilégio `parabellum_worker` (`NOBYPASSRLS`).
+- Validação de configuração fail-fast na subida (`IValidateOptions<T>` + `ValidateOnStart`).
+- Backup lógico comprimido e criptografado (`pg_dump` + `gzip` + `age` ou `gpg`) via comando `backup`.
+- CLI para sincronizar, consultar status, validar configuração, aplicar migrações e gerar backups.
+- Logs JSON com mascaramento de dados sensíveis e traces `Parabellum`, `HttpClient` e `Npgsql`; exportação OTLP opcional.
+- Imagem Docker não-root com `cap_drop: [ALL]`, `read_only: true` e `healthcheck` por heartbeat.
 
-Integrações com Notion e Telegram, regras de categorização, relatórios e backups automatizados ainda não estão disponíveis.
+Integrações com Notion e Telegram, regras de categorização (`config/rules.yaml`) e relatórios diários ainda não estão disponíveis (previstos para fases seguintes).
 
 ## Começar com Docker
 
@@ -89,7 +91,32 @@ docker compose exec worker dotnet Parabellum.Host.dll config validate
 docker compose exec worker dotnet Parabellum.Host.dll db migrate
 docker compose exec worker dotnet Parabellum.Host.dll sync
 docker compose exec worker dotnet Parabellum.Host.dll sync --full
+docker compose exec worker dotnet Parabellum.Host.dll sync --no-migrate
 docker compose exec worker dotnet Parabellum.Host.dll status
+docker compose exec worker dotnet Parabellum.Host.dll backup
+```
+
+Códigos de saída da CLI: `0` sucesso, `1` falha em execução, `2` argumentos/configuração inválidos, `3` lock de sincronização ocupado, `4` sincronização concluída como `partial`.
+
+## Backup lógico criptografado e restauração
+
+Antes de gerar backups com `age`, gere um par de chaves fora do servidor de produção e configure apenas a chave pública (`Backup__AgePublicKey`) no `.env`:
+
+```bash
+age-keygen -o parabellum-backup-key.txt
+```
+
+Para gerar o backup comprimido e criptografado (usa `Database__DirectConnectionString`, ou `Database__ConnectionString` como fallback):
+
+```bash
+docker compose exec worker dotnet Parabellum.Host.dll backup
+```
+
+Para restaurar em uma instância PostgreSQL limpa e descartável usando a chave privada guardada fora do servidor:
+
+```bash
+psql "Host=localhost;Port=5432;Database=postgres;Username=postgres" -c "CREATE ROLE parabellum_worker NOLOGIN NOBYPASSRLS; DROP SCHEMA IF EXISTS public;"
+age -d -i parabellum-backup-key.txt parabellum-backup-YYYYMMDD-HHMMSSZ.sql.gz.age | gzip -d | psql -v ON_ERROR_STOP=1 "Host=localhost;Port=5432;Database=postgres;Username=postgres"
 ```
 
 Para encerrar o serviço:
@@ -100,7 +127,7 @@ docker compose down
 
 ## Desenvolvimento e testes
 
-Requisitos: **.NET 10 SDK**. Para restaurar, compilar e executar os testes:
+Requisitos: **.NET 10 SDK** (fixado em [`global.json`](./global.json)). Para restaurar, compilar e executar os testes:
 
 ```bash
 dotnet restore Parabellum.slnx
@@ -108,19 +135,19 @@ dotnet build Parabellum.slnx --configuration Release --no-restore
 dotnet test Parabellum.slnx --configuration Release --no-build
 ```
 
-Os testes não precisam de credenciais bancárias. Um teste adicional valida migrações e RLS em PostgreSQL 16: usa Docker se estiver disponível ou a connection string definida em `PARABELLUM_TEST_POSTGRES_CONNECTION_STRING`.
+Os testes não precisam de credenciais bancárias. Os testes de integração com PostgreSQL 16 (RLS, `security_invoker`, papel `parabellum_worker`, `pg_try_advisory_lock` e backup/restauração) usam `[PostgresFact]`: localmente exigem Docker ativo ou `PARABELLUM_TEST_POSTGRES_CONNECTION_STRING` (com skip explícito se ausentes), e no CI (`CI=true` / `PARABELLUM_REQUIRE_POSTGRES_TESTS=true`) são obrigatórios.
 
-O GitHub Actions executa build e testes em pushes e pull requests para `main`.
+O GitHub Actions executa auditoria de pacotes (`dotnet list package --vulnerable --include-transitive`), build, testes unitários e de integração com PostgreSQL real, e build multi-arquitetura Docker (`linux/amd64`, `linux/arm64`) em pushes e pull requests para `main`.
 
 ## Observabilidade opcional
 
-O worker escreve logs JSON no `stdout`. Para iniciar também o OpenObserve local:
+O worker escreve logs JSON no `stdout`. Defina `OPENOBSERVE_ROOT_PASSWORD` com uma senha forte no `.env` (o Docker Compose valida essa variável na leitura do `docker-compose.yml` e falha se estiver vazia). Para iniciar também o OpenObserve local:
 
 ```bash
 docker compose --profile observability up -d
 ```
 
-O OpenObserve é publicado apenas em `127.0.0.1:5080`. Configure credenciais próprias no `.env` antes de habilitá-lo e não exponha essa porta publicamente.
+O OpenObserve usa versão e digest pinados, container `read_only`, `cap_drop: [ALL]` e é publicado apenas em `127.0.0.1:5080`. Nunca exponha essa porta publicamente.
 
 ## Segurança e privacidade
 

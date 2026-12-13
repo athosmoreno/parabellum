@@ -40,6 +40,10 @@ public sealed class PluggyOptions
 
     public string SyncCron { get; set; } = "0 */6 * * *";
     public bool EnableScheduledSync { get; set; } = true;
+    public bool EnableStartupCatchUp { get; set; } = true;
+
+    [Range(0, 168)]
+    public int StartupCatchUpThresholdHours { get; set; } = 12;
 
     public IReadOnlyList<string> GetDistinctItemIds()
     {
@@ -68,4 +72,17 @@ public sealed class TelemetryOptions
     public string TimeZoneId { get; set; } = "America/Sao_Paulo";
     public string? OtlpEndpoint { get; set; }
     public string? OtlpHeaders { get; set; }
+}
+
+public sealed class BackupOptions
+{
+    public const string SectionName = "Backup";
+
+    public string OutputDirectory { get; set; } = "/var/lib/parabellum/backups";
+    public string EncryptionTool { get; set; } = "age";
+    public string? AgePublicKey { get; set; }
+    public string? Passphrase { get; set; }
+    public string PgDumpPath { get; set; } = "pg_dump";
+    public string AgePath { get; set; } = "age";
+    public string GpgPath { get; set; } = "gpg";
 }

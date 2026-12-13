@@ -4,7 +4,7 @@ FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 ARG TARGETARCH
 WORKDIR /src
 
-COPY Directory.Build.props Directory.Packages.props Parabellum.slnx ./
+COPY .editorconfig Directory.Build.props Directory.Packages.props Parabellum.slnx ./
 COPY src/Parabellum.Domain/Parabellum.Domain.csproj src/Parabellum.Domain/
 COPY src/Parabellum.Application/Parabellum.Application.csproj src/Parabellum.Application/
 COPY src/Parabellum.Infrastructure/Parabellum.Infrastructure.csproj src/Parabellum.Infrastructure/
@@ -27,7 +27,11 @@ ENV TZ=America/Sao_Paulo \
     DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false \
     DOTNET_EnableDiagnostics=0
 
-RUN mkdir -p /var/lib/parabellum && chown -R "$APP_UID:$APP_UID" /var/lib/parabellum /app
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends postgresql-client age && \
+    rm -rf /var/lib/apt/lists/* && \
+    mkdir -p /var/lib/parabellum /var/lib/parabellum/backups && \
+    chown -R "$APP_UID:$APP_UID" /var/lib/parabellum /app
 COPY --from=build --chown=$APP_UID:$APP_UID /app/publish ./
 
 USER $APP_UID

@@ -64,7 +64,8 @@ public sealed class PostgresMigrationAndRlsTests
         }
     }
 
-    [Fact]
+    [PostgresFact]
+    [Trait("Category", "Integration")]
     public async Task LivePostgreSql_EnforcesRlsDenyAllForAnonAndAuthenticated_AndComputesAggregateViews()
     {
         var externalConnectionString = Environment.GetEnvironmentVariable("PARABELLUM_TEST_POSTGRES_CONNECTION_STRING");
@@ -77,25 +78,11 @@ public sealed class PostgresMigrationAndRlsTests
         }
         else
         {
-            try
-            {
-                container = new PostgreSqlBuilder("postgres:16-alpine")
-                    .Build();
+            container = new PostgreSqlBuilder("postgres:16-alpine")
+                .Build();
 
-                await container.StartAsync();
-                connectionString = container.GetConnectionString();
-            }
-            catch (Exception)
-            {
-                // Docker daemon is not installed or not running on this workstation;
-                // offline migration & DDL assertions run in the companion test above.
-                if (container is not null)
-                {
-                    await container.DisposeAsync();
-                }
-
-                return;
-            }
+            await container.StartAsync();
+            connectionString = container.GetConnectionString();
         }
 
         try
