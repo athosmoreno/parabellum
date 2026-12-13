@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Parabellum.Domain/Parabellum.Domain.csproj" />
+    <Project Path="src/Parabellum.Application/Parabellum.Application.csproj" />
+    <Project Path="src/Parabellum.Infrastructure/Parabellum.Infrastructure.csproj" />
+    <Project Path="src/Parabellum.Host/Parabellum.Host.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Parabellum.UnitTests/Parabellum.UnitTests.csproj" />
+    <Project Path="tests/Parabellum.IntegrationTests/Parabellum.IntegrationTests.csproj" />
+  </Folder>
+</Solution>
