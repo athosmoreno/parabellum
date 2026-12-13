@@ -8,7 +8,7 @@ public sealed class Connection
     public required string Status { get; set; }
     public string? ExecutionStatus { get; set; }
     public DateTimeOffset? LastPluggyUpdatedAtUtc { get; set; }
-    public DateTimeOffset LastSyncedAtUtc { get; set; }
+    public DateTimeOffset? LastSyncedAtUtc { get; set; }
     public DateTimeOffset? ConsentExpiresAtUtc { get; set; }
     public string? LastErrorCode { get; set; }
     public string? LastErrorMessage { get; set; }
@@ -28,7 +28,7 @@ public sealed class Account
     public required string Name { get; set; }
     public string? CustomAlias { get; set; }
     public required string InstitutionName { get; set; }
-    public decimal Balance { get; set; }
+    public decimal? Balance { get; set; }
     public decimal? CreditLimit { get; set; }
     public decimal? AvailableCreditLimit { get; set; }
     public string CurrencyCode { get; set; } = "BRL";
@@ -38,6 +38,7 @@ public sealed class Account
     public DateOnly? CurrentBalanceCloseDate { get; set; }
     public DateOnly? CurrentBalanceDueDate { get; set; }
     public bool IsActive { get; set; } = true;
+    public bool InitialHistoryCompleted { get; set; }
     public DateTimeOffset CreatedAtUtc { get; set; }
     public DateTimeOffset UpdatedAtUtc { get; set; }
 
@@ -51,7 +52,7 @@ public sealed class Bill
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid AccountId { get; set; }
     public required string PluggyBillId { get; set; }
-    public decimal TotalAmount { get; set; }
+    public decimal? TotalAmount { get; set; }
     public decimal? MinimumPaymentAmount { get; set; }
     public string CurrencyCode { get; set; } = "BRL";
     public DateOnly? ClosingDate { get; set; }

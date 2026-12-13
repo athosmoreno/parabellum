@@ -41,7 +41,7 @@ namespace Parabellum.Infrastructure.Persistence.Migrations
                         .HasColumnType("numeric(18,2)")
                         .HasColumnName("available_credit_limit");
 
-                    b.Property<decimal>("Balance")
+                    b.Property<decimal?>("Balance")
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)")
                         .HasColumnName("balance");
@@ -85,6 +85,10 @@ namespace Parabellum.Infrastructure.Persistence.Migrations
                     b.Property<short?>("DueDay")
                         .HasColumnType("smallint")
                         .HasColumnName("due_day");
+
+                    b.Property<bool>("InitialHistoryCompleted")
+                        .HasColumnType("boolean")
+                        .HasColumnName("initial_history_completed");
 
                     b.Property<string>("InstitutionName")
                         .IsRequired()
@@ -215,7 +219,7 @@ namespace Parabellum.Infrastructure.Persistence.Migrations
                         .HasColumnType("character varying(32)")
                         .HasColumnName("status");
 
-                    b.Property<decimal>("TotalAmount")
+                    b.Property<decimal?>("TotalAmount")
                         .HasPrecision(18, 2)
                         .HasColumnType("numeric(18,2)")
                         .HasColumnName("total_amount");
@@ -423,7 +427,7 @@ namespace Parabellum.Infrastructure.Persistence.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("last_pluggy_updated_at_utc");
 
-                    b.Property<DateTimeOffset>("LastSyncedAtUtc")
+                    b.Property<DateTimeOffset?>("LastSyncedAtUtc")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("last_synced_at_utc");
 

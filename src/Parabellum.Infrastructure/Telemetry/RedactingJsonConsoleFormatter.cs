@@ -9,8 +9,9 @@ using Parabellum.Domain.Services;
 
 namespace Parabellum.Infrastructure.Telemetry;
 
-public sealed class RedactingJsonConsoleFormatter() : ConsoleFormatter(FormatterName)
+public sealed class RedactingJsonConsoleFormatter(TimeProvider? timeProvider = null) : ConsoleFormatter(FormatterName)
 {
+    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     public const string FormatterName = "parabellum-redacting-json";
 
     public override void Write<TState>(
@@ -28,7 +29,7 @@ public sealed class RedactingJsonConsoleFormatter() : ConsoleFormatter(Formatter
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
-            writer.WriteString("timestamp", DateTimeOffset.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
+            writer.WriteString("timestamp", _timeProvider.GetUtcNow().ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture));
             writer.WriteString("level", logEntry.LogLevel.ToString());
             writer.WriteString("category", logEntry.Category);
 

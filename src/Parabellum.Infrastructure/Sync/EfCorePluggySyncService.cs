@@ -21,6 +21,8 @@ public sealed class EfCorePluggySyncService(
     TimeProvider timeProvider,
     ILogger<EfCorePluggySyncService> logger) : IPluggySyncService, IDisposable
 {
+    private static readonly TimeSpan OrphanRunThreshold = TimeSpan.FromHours(2);
+    private static readonly string[] OrphanedRunErrors = ["Orphaned running execution repaired on subsequent sync start."];
     private readonly SemaphoreSlim _syncLock = new(1, 1);
 
     public async Task<SyncExecutionResult> SynchronizeAsync(
@@ -33,13 +35,22 @@ public sealed class EfCorePluggySyncService(
         var itemIds = options.GetDistinctItemIds();
         ValidateConfiguration(options, itemIds);
 
-        if (!await _syncLock.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false))
+        if (!await _syncLock.WaitAsync(TimeSpan.Zero, cancellationToken).ConfigureAwait(false))
         {
-            throw new InvalidOperationException("Another synchronization run is already in progress.");
+            throw new SyncAlreadyRunningException("Another synchronization run is already in progress in this process.");
         }
 
         try
         {
+            await using var distributedLock = await PostgresSyncAdvisoryLock
+                .TryAcquireAsync(dbContextFactory, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!distributedLock.Acquired)
+            {
+                throw new SyncAlreadyRunningException("Another synchronization run holds the PostgreSQL advisory lock.");
+            }
+
             return await ExecuteSynchronizeLockedAsync(request, options, itemIds, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -71,19 +82,20 @@ public sealed class EfCorePluggySyncService(
             ["full_history"] = request.FullHistory
         });
 
-        await using var db = await dbContextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+        await RepairOrphanedRunningRunsAsync(startedAtUtc, cancellationToken).ConfigureAwait(false);
 
-        var syncRun = new SyncRun
+        await using (var startDb = await dbContextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false))
         {
-            Id = syncRunId,
-            TriggerSource = request.TriggerSource,
-            IsFullSync = request.FullHistory,
-            StartedAtUtc = startedAtUtc,
-            Status = "running"
-        };
-
-        db.SyncRuns.Add(syncRun);
-        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            startDb.SyncRuns.Add(new SyncRun
+            {
+                Id = syncRunId,
+                TriggerSource = request.TriggerSource,
+                IsFullSync = request.FullHistory,
+                StartedAtUtc = startedAtUtc,
+                Status = "running"
+            });
+            await startDb.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
 
         logger.LogInformation(
             "Starting Pluggy synchronization across {ItemCount} configured Meu Pluggy item(s).",
@@ -95,112 +107,155 @@ public sealed class EfCorePluggySyncService(
         var billsUpdated = 0;
         var txCreated = 0;
         var txUpdated = 0;
+        var wasCancelled = false;
+        var unhandledFailure = false;
         var todayInSaoPaulo = BrazilTime.ToBusinessDate(startedAtUtc);
 
-        foreach (var itemId in itemIds)
+        try
         {
-            var maskedItemId = SensitiveDataRedactor.MaskIdentifier(itemId);
-            try
+            foreach (var itemId in itemIds)
             {
-                var itemCounters = await SyncSingleItemAsync(
-                    db,
-                    itemId,
-                    request.FullHistory,
-                    options.IncrementalLookbackDays,
-                    todayInSaoPaulo,
+                var maskedItemId = SensitiveDataRedactor.MaskIdentifier(itemId);
+                try
+                {
+                    // Fresh DbContext per item so a failure in one item never poisons the change tracker of subsequent items.
+                    var itemCounters = await SyncSingleItemAsync(
+                        itemId,
+                        request.FullHistory,
+                        options.IncrementalLookbackDays,
+                        todayInSaoPaulo,
+                        warningsAndErrors,
+                        cancellationToken).ConfigureAwait(false);
+
+                    if (itemCounters.ItemSynced)
+                    {
+                        itemsProcessed++;
+                    }
+
+                    accountsProcessed += itemCounters.AccountsProcessed;
+                    billsCreated += itemCounters.BillsCreated;
+                    billsUpdated += itemCounters.BillsUpdated;
+                    txCreated += itemCounters.TransactionsCreated;
+                    txUpdated += itemCounters.TransactionsUpdated;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    wasCancelled = true;
+                    warningsAndErrors.Add("Synchronization cancelled before completing all configured items.");
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    ParabellumDiagnostics.IntegrationErrors.Add(1, new KeyValuePair<string, object?>("integration", "pluggy"));
+                    warningsAndErrors.Add($"Item {maskedItemId}: synchronization failed ({ex.GetType().Name}).");
+                    logger.LogError(ex, "Failed to synchronize Pluggy item {MaskedItemId}: {RedactedMessage}", maskedItemId, SensitiveDataRedactor.Redact(ex.Message));
+                }
+            }
+
+            // Reconcile internal transfers in an isolated DbContext
+            await using (var reconcileDb = await dbContextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var pairedTransfers = await ReconcileInternalTransfersAsync(
+                    reconcileDb,
+                    request.FullHistory ? null : todayInSaoPaulo.AddDays(-options.IncrementalLookbackDays),
+                    timeProvider.GetUtcNow(),
                     cancellationToken).ConfigureAwait(false);
 
-                itemsProcessed++;
-                accountsProcessed += itemCounters.AccountsProcessed;
-                billsCreated += itemCounters.BillsCreated;
-                billsUpdated += itemCounters.BillsUpdated;
-                txCreated += itemCounters.TransactionsCreated;
-                txUpdated += itemCounters.TransactionsUpdated;
+                txUpdated += pairedTransfers;
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+
+            // Rotate old sync_runs using injected TimeProvider
+            await using (var pruneDb = await dbContextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false))
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                ParabellumDiagnostics.IntegrationErrors.Add(1, new KeyValuePair<string, object?>("integration", "pluggy"));
-                var redactedError = SensitiveDataRedactor.Redact(ex.Message);
-                warningsAndErrors.Add($"Item {maskedItemId}: {redactedError}");
-                logger.LogError(ex, "Failed to synchronize Pluggy item {MaskedItemId}: {RedactedMessage}", maskedItemId, redactedError);
+                await PruneExpiredSyncRunsAsync(pruneDb, databaseOptions.Value.SyncRunRetentionDays, timeProvider.GetUtcNow(), cancellationToken).ConfigureAwait(false);
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            wasCancelled = true;
+            throw;
+        }
+        catch (Exception ex)
+        {
+            unhandledFailure = true;
+            ParabellumDiagnostics.IntegrationErrors.Add(1, new KeyValuePair<string, object?>("integration", "pluggy"));
+            warningsAndErrors.Add($"Post-item synchronization step failed ({ex.GetType().Name}).");
+            logger.LogError(ex, "Post-item synchronization step failed: {RedactedMessage}", SensitiveDataRedactor.Redact(ex.Message));
+            throw;
+        }
+        finally
+        {
+            stopwatch.Stop();
+            var finishedAtUtc = timeProvider.GetUtcNow();
 
-        // Pair cross-account internal transfers across checking/savings accounts in the recent window
-        var pairedTransfers = await ReconcileInternalTransfersAsync(
-            db,
-            request.FullHistory ? null : todayInSaoPaulo.AddDays(-options.IncrementalLookbackDays),
-            timeProvider.GetUtcNow(),
-            cancellationToken).ConfigureAwait(false);
+            var finalStatus = wasCancelled
+                ? "cancelled"
+                : unhandledFailure
+                    ? (itemsProcessed > 0 ? "partial" : "failed")
+                    : warningsAndErrors.Count switch
+                    {
+                        0 => "succeeded",
+                        _ when itemsProcessed > 0 => "partial",
+                        _ => "failed"
+                    };
 
-        txUpdated += pairedTransfers;
+            await FinalizeSyncRunAsync(
+                syncRunId,
+                finalStatus,
+                finishedAtUtc,
+                itemsProcessed,
+                accountsProcessed,
+                billsCreated,
+                billsUpdated,
+                txCreated,
+                txUpdated,
+                warningsAndErrors).ConfigureAwait(false);
 
-        // Rotate old sync_runs to keep Supabase database well below 500 MB free plan quota
-        await PruneExpiredSyncRunsAsync(db, databaseOptions.Value.SyncRunRetentionDays, cancellationToken).ConfigureAwait(false);
+            ParabellumDiagnostics.SyncDurationMs.Record(
+                stopwatch.Elapsed.TotalMilliseconds,
+                new KeyValuePair<string, object?>("status", finalStatus));
 
-        stopwatch.Stop();
-        var finishedAtUtc = timeProvider.GetUtcNow();
+            if (txCreated > 0)
+            {
+                ParabellumDiagnostics.TransactionsProcessed.Add(txCreated, new KeyValuePair<string, object?>("action", "created"));
+            }
 
-        var finalStatus = warningsAndErrors.Count switch
+            if (txUpdated > 0)
+            {
+                ParabellumDiagnostics.TransactionsProcessed.Add(txUpdated, new KeyValuePair<string, object?>("action", "updated"));
+            }
+
+            if (finalStatus is "succeeded" or "partial")
+            {
+                ParabellumDiagnostics.RecordSuccessfulSyncTimestamp(finishedAtUtc);
+            }
+
+            logger.LogInformation(
+                "Completed Pluggy synchronization with status {Status} in {DurationMs:F0} ms (items={ItemsProcessed}, accounts={AccountsProcessed}, billsCreated={BillsCreated}, billsUpdated={BillsUpdated}, txCreated={TransactionsCreated}, txUpdated={TransactionsUpdated}, warnings={WarningCount}).",
+                finalStatus,
+                stopwatch.Elapsed.TotalMilliseconds,
+                itemsProcessed,
+                accountsProcessed,
+                billsCreated,
+                billsUpdated,
+                txCreated,
+                txUpdated,
+                warningsAndErrors.Count);
+        }
+
+        var completedAtUtc = timeProvider.GetUtcNow();
+        var status = warningsAndErrors.Count switch
         {
             0 => "succeeded",
             _ when itemsProcessed > 0 => "partial",
             _ => "failed"
         };
 
-        syncRun.FinishedAtUtc = finishedAtUtc;
-        syncRun.Status = finalStatus;
-        syncRun.ItemsProcessed = itemsProcessed;
-        syncRun.AccountsProcessed = accountsProcessed;
-        syncRun.BillsCreated = billsCreated;
-        syncRun.BillsUpdated = billsUpdated;
-        syncRun.TransactionsCreated = txCreated;
-        syncRun.TransactionsUpdated = txUpdated;
-        syncRun.ErrorsJson = warningsAndErrors.Count > 0
-            ? JsonSerializer.Serialize(warningsAndErrors)
-            : null;
-
-        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-
-        ParabellumDiagnostics.SyncDurationMs.Record(
-            stopwatch.Elapsed.TotalMilliseconds,
-            new KeyValuePair<string, object?>("status", finalStatus));
-
-        if (txCreated > 0)
-        {
-            ParabellumDiagnostics.TransactionsProcessed.Add(txCreated, new KeyValuePair<string, object?>("action", "created"));
-        }
-
-        if (txUpdated > 0)
-        {
-            ParabellumDiagnostics.TransactionsProcessed.Add(txUpdated, new KeyValuePair<string, object?>("action", "updated"));
-        }
-
-        if (finalStatus is "succeeded" or "partial")
-        {
-            ParabellumDiagnostics.RecordSuccessfulSyncTimestamp(finishedAtUtc);
-        }
-
-        logger.LogInformation(
-            "Completed Pluggy synchronization with status {Status} in {DurationMs:F0} ms (items={ItemsProcessed}, accounts={AccountsProcessed}, billsCreated={BillsCreated}, billsUpdated={BillsUpdated}, txCreated={TransactionsCreated}, txUpdated={TransactionsUpdated}).",
-            finalStatus,
-            stopwatch.Elapsed.TotalMilliseconds,
-            itemsProcessed,
-            accountsProcessed,
-            billsCreated,
-            billsUpdated,
-            txCreated,
-            txUpdated);
-
         return new SyncExecutionResult(
             SyncRunId: syncRunId,
-            Status: finalStatus,
+            Status: status,
             StartedAtUtc: startedAtUtc,
-            FinishedAtUtc: finishedAtUtc,
+            FinishedAtUtc: completedAtUtc,
             ItemsProcessed: itemsProcessed,
             AccountsProcessed: accountsProcessed,
             BillsCreated: billsCreated,
@@ -210,37 +265,117 @@ public sealed class EfCorePluggySyncService(
             WarningsAndErrors: warningsAndErrors);
     }
 
+    private async Task RepairOrphanedRunningRunsAsync(DateTimeOffset nowUtc, CancellationToken cancellationToken)
+    {
+        var orphanCutoff = nowUtc - OrphanRunThreshold;
+        await using var db = await dbContextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+
+        var orphaned = await db.SyncRuns
+            .Where(x => x.Status == "running" && x.StartedAtUtc < orphanCutoff)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        if (orphaned.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var run in orphaned)
+        {
+            run.Status = "failed";
+            run.FinishedAtUtc = nowUtc;
+            run.ErrorsJson = JsonSerializer.Serialize(OrphanedRunErrors);
+        }
+
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        logger.LogWarning("Repaired {Count} orphaned running sync_run record(s).", orphaned.Count);
+    }
+
+    private async Task FinalizeSyncRunAsync(
+        Guid syncRunId,
+        string finalStatus,
+        DateTimeOffset finishedAtUtc,
+        int itemsProcessed,
+        int accountsProcessed,
+        int billsCreated,
+        int billsUpdated,
+        int txCreated,
+        int txUpdated,
+        List<string> warningsAndErrors)
+    {
+        try
+        {
+            await using var finalizeDb = await dbContextFactory.CreateDbContextAsync(CancellationToken.None).ConfigureAwait(false);
+            var syncRun = await finalizeDb.SyncRuns
+                .FirstOrDefaultAsync(x => x.Id == syncRunId, CancellationToken.None)
+                .ConfigureAwait(false);
+
+            if (syncRun is null)
+            {
+                return;
+            }
+
+            syncRun.FinishedAtUtc = finishedAtUtc;
+            syncRun.Status = finalStatus;
+            syncRun.ItemsProcessed = itemsProcessed;
+            syncRun.AccountsProcessed = accountsProcessed;
+            syncRun.BillsCreated = billsCreated;
+            syncRun.BillsUpdated = billsUpdated;
+            syncRun.TransactionsCreated = txCreated;
+            syncRun.TransactionsUpdated = txUpdated;
+            syncRun.ErrorsJson = warningsAndErrors.Count > 0
+                ? JsonSerializer.Serialize(warningsAndErrors)
+                : null;
+
+            await finalizeDb.SaveChangesAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to finalize sync_run {SyncRunId} with status {Status}.", syncRunId, finalStatus);
+        }
+    }
+
     private async Task<ItemSyncCounters> SyncSingleItemAsync(
-        ParabellumDbContext db,
         string itemId,
         bool fullHistory,
         int lookbackDays,
         DateOnly todayInSaoPaulo,
+        List<string> warningsAndErrors,
         CancellationToken cancellationToken)
     {
         using var itemActivity = ParabellumDiagnostics.ActivitySource.StartActivity("pluggy.sync.item");
-        itemActivity?.SetTag("pluggy.item_masked", SensitiveDataRedactor.MaskIdentifier(itemId));
+        var maskedItemId = SensitiveDataRedactor.MaskIdentifier(itemId);
+        itemActivity?.SetTag("pluggy.item_masked", maskedItemId);
+
+        await using var db = await dbContextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
 
         var nowUtc = timeProvider.GetUtcNow();
         var itemDto = await pluggyClient.GetItemAsync(itemId, cancellationToken).ConfigureAwait(false);
 
+        var itemIdNormalized = PluggyRecordMapper.Truncate(itemDto.Id, 64);
+        var connectorName = PluggyRecordMapper.Truncate(itemDto.ConnectorName, 160);
+        var itemStatus = PluggyRecordMapper.Truncate(itemDto.Status, 64);
+        var itemExecutionStatus = itemDto.ExecutionStatus is null ? null : PluggyRecordMapper.Truncate(itemDto.ExecutionStatus, 64);
+        var itemErrorCode = itemDto.ErrorCode is null ? null : PluggyRecordMapper.Truncate(itemDto.ErrorCode, 128);
+        var itemErrorMessage = itemDto.ErrorMessage is null ? null : PluggyRecordMapper.Truncate(itemDto.ErrorMessage, 512);
+
         var connection = await db.Connections
-            .FirstOrDefaultAsync(x => x.PluggyItemId == itemDto.Id, cancellationToken)
+            .FirstOrDefaultAsync(x => x.PluggyItemId == itemIdNormalized, cancellationToken)
             .ConfigureAwait(false);
 
         if (connection is null)
         {
             connection = new Connection
             {
-                PluggyItemId = itemDto.Id,
-                ConnectorName = itemDto.ConnectorName,
-                Status = itemDto.Status,
-                ExecutionStatus = itemDto.ExecutionStatus,
+                PluggyItemId = itemIdNormalized,
+                ConnectorName = connectorName,
+                Status = itemStatus,
+                ExecutionStatus = itemExecutionStatus,
                 LastPluggyUpdatedAtUtc = itemDto.LastUpdatedAt,
-                LastSyncedAtUtc = nowUtc,
+                LastSyncedAtUtc = null,
                 ConsentExpiresAtUtc = itemDto.ConsentExpiresAt,
-                LastErrorCode = itemDto.ErrorCode,
-                LastErrorMessage = itemDto.ErrorMessage,
+                LastErrorCode = itemErrorCode,
+                LastErrorMessage = itemErrorMessage,
                 CreatedAtUtc = nowUtc,
                 UpdatedAtUtc = nowUtc
             };
@@ -248,63 +383,92 @@ public sealed class EfCorePluggySyncService(
         }
         else
         {
-            connection.ConnectorName = itemDto.ConnectorName;
-            connection.Status = itemDto.Status;
-            connection.ExecutionStatus = itemDto.ExecutionStatus;
+            connection.ConnectorName = connectorName;
+            connection.Status = itemStatus;
+            connection.ExecutionStatus = itemExecutionStatus;
             connection.LastPluggyUpdatedAtUtc = itemDto.LastUpdatedAt;
-            connection.LastSyncedAtUtc = nowUtc;
             connection.ConsentExpiresAtUtc = itemDto.ConsentExpiresAt;
-            connection.LastErrorCode = itemDto.ErrorCode;
-            connection.LastErrorMessage = itemDto.ErrorMessage;
+            connection.LastErrorCode = itemErrorCode;
+            connection.LastErrorMessage = itemErrorMessage;
             connection.UpdatedAtUtc = nowUtc;
         }
 
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
-        var accountDtos = await pluggyClient.GetAccountsAsync(itemDto.Id, cancellationToken).ConfigureAwait(false);
-        var counters = new ItemSyncCounters();
-
-        foreach (var accountDto in accountDtos)
+        // Guard against syncing stale accounts when the Meu Pluggy item is in error or consent expired state.
+        if (!PluggyRecordMapper.IsItemHealthyForSync(itemDto, nowUtc))
         {
-            var account = await UpsertAccountAsync(db, connection, accountDto, nowUtc, cancellationToken).ConfigureAwait(false);
+            var reason = string.IsNullOrWhiteSpace(itemDto.ErrorCode)
+                ? (itemDto.ConsentExpiresAt.HasValue && itemDto.ConsentExpiresAt.Value <= nowUtc
+                    ? "CONSENT_EXPIRED"
+                    : $"{itemDto.Status}/{itemDto.ExecutionStatus ?? "UNKNOWN"}")
+                : itemDto.ErrorCode;
+            warningsAndErrors.Add($"Item {maskedItemId}: unhealthy item state ({reason}); accounts not synced.");
+            return new ItemSyncCounters { ItemSynced = false };
+        }
+
+        var accountsFetch = await pluggyClient.GetAccountsWithWarningsAsync(itemDto.Id, cancellationToken).ConfigureAwait(false);
+        warningsAndErrors.AddRange(accountsFetch.Warnings);
+
+        if (accountsFetch.Items.Count == 0)
+        {
+            warningsAndErrors.Add($"Item {maskedItemId}: Pluggy returned zero accounts.");
+            return new ItemSyncCounters { ItemSynced = false };
+        }
+
+        var counters = new ItemSyncCounters();
+        var seenAccountIds = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var accountDto in accountsFetch.Items)
+        {
+            var normalizedAccountId = PluggyRecordMapper.Truncate(accountDto.Id, 64);
+            seenAccountIds.Add(normalizedAccountId);
+            var account = await UpsertAccountAsync(db, connection, accountDto, nowUtc, warningsAndErrors, cancellationToken).ConfigureAwait(false);
             counters.AccountsProcessed++;
 
-            var billMapByPluggyId = new Dictionary<string, Bill>(StringComparer.Ordinal);
-            IReadOnlyList<PluggyBillDto> billDtos = [];
+            var billDtos = Array.Empty<PluggyBillDto>() as IReadOnlyList<PluggyBillDto>;
 
             if (string.Equals(account.AccountType, "credit_card", StringComparison.OrdinalIgnoreCase))
             {
-                billDtos = await pluggyClient.GetBillsAsync(accountDto.Id, cancellationToken).ConfigureAwait(false);
+                var billsFetch = await pluggyClient.GetBillsWithWarningsAsync(accountDto.Id, cancellationToken).ConfigureAwait(false);
+                warningsAndErrors.AddRange(billsFetch.Warnings);
+                billDtos = billsFetch.Items;
+
                 var billCounters = await UpsertBillsAsync(
                     db,
                     account,
                     billDtos,
                     todayInSaoPaulo,
                     nowUtc,
-                    billMapByPluggyId,
+                    warningsAndErrors,
                     cancellationToken).ConfigureAwait(false);
 
                 counters.BillsCreated += billCounters.Created;
                 counters.BillsUpdated += billCounters.Updated;
             }
 
-            var hasAnyExistingTransactions = await db.Transactions
-                .AnyAsync(x => x.AccountId == account.Id, cancellationToken)
+            // Build lookup against ALL persisted bills for this account (not only the current fetch page).
+            var allAccountBillsByPluggyId = await db.Bills
+                .Where(x => x.AccountId == account.Id)
+                .ToDictionaryAsync(x => x.PluggyBillId, StringComparer.Ordinal, cancellationToken)
                 .ConfigureAwait(false);
 
-            DateOnly? fromDate = fullHistory || !hasAnyExistingTransactions
+            var shouldFetchFullHistory = fullHistory || !account.InitialHistoryCompleted;
+            DateOnly? fromDate = shouldFetchFullHistory
                 ? null
                 : todayInSaoPaulo.AddDays(-lookbackDays);
 
-            var transactionDtos = await pluggyClient
-                .GetTransactionsAsync(accountDto.Id, fromDate, cancellationToken)
+            var txFetch = await pluggyClient
+                .GetTransactionsWithWarningsAsync(accountDto.Id, fromDate, cancellationToken)
                 .ConfigureAwait(false);
+
+            warningsAndErrors.AddRange(txFetch.Warnings);
 
             var txCounters = await UpsertTransactionsAsync(
                 db,
                 account,
-                transactionDtos,
-                billMapByPluggyId,
+                txFetch.Items,
+                allAccountBillsByPluggyId,
                 fromDate,
                 todayInSaoPaulo,
                 lookbackDays,
@@ -314,8 +478,16 @@ public sealed class EfCorePluggySyncService(
             counters.TransactionsCreated += txCounters.Created;
             counters.TransactionsUpdated += txCounters.Updated;
 
+            // Mark initial full history complete only after a full fetch finishes without pagination truncation.
+            if (shouldFetchFullHistory && !txFetch.IsTruncated && !account.InitialHistoryCompleted)
+            {
+                account.InitialHistoryCompleted = true;
+                account.UpdatedAtUtc = nowUtc;
+                await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             // Update bill paid/reverted status using 1:1 payment allocation
-            if (billDtos.Count > 0)
+            if (allAccountBillsByPluggyId.Count > 0)
             {
                 counters.BillsUpdated += await RefreshPaidBillsFromTransactionsAsync(
                     db,
@@ -326,6 +498,28 @@ public sealed class EfCorePluggySyncService(
             }
         }
 
+        // Deactivate accounts that disappeared from Pluggy for this connection (only when listing was not truncated)
+        if (!accountsFetch.IsTruncated)
+        {
+            var missingAccounts = await db.Accounts
+                .Where(x => x.ConnectionId == connection.Id && x.IsActive && !seenAccountIds.Contains(x.PluggyAccountId))
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            foreach (var missing in missingAccounts)
+            {
+                missing.IsActive = false;
+                missing.UpdatedAtUtc = nowUtc;
+            }
+        }
+
+        // Advance LastSyncedAtUtc only after all accounts for this item completed cleanly
+        var syncedAtUtc = timeProvider.GetUtcNow();
+        connection.LastSyncedAtUtc = syncedAtUtc;
+        connection.UpdatedAtUtc = syncedAtUtc;
+        await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+        counters.ItemSynced = true;
         return counters;
     }
 
@@ -334,36 +528,47 @@ public sealed class EfCorePluggySyncService(
         Connection connection,
         PluggyAccountDto dto,
         DateTimeOffset nowUtc,
+        List<string> warningsAndErrors,
         CancellationToken cancellationToken)
     {
+        var pluggyAccountId = PluggyRecordMapper.Truncate(dto.Id, 64);
         var accountType = PluggyRecordMapper.MapAccountType(dto.Type, dto.Subtype);
+        var subtype = dto.Subtype is null ? null : PluggyRecordMapper.Truncate(dto.Subtype, 64);
+        var lastFourDigits = dto.LastFourDigits is null ? null : PluggyRecordMapper.Truncate(dto.LastFourDigits, 4);
+        var currencyCode = PluggyRecordMapper.Truncate(string.IsNullOrWhiteSpace(dto.CurrencyCode) ? "BRL" : dto.CurrencyCode.Trim().ToUpperInvariant(), 8);
         var closingDay = dto.CreditData?.BalanceCloseDate is { } closeDate ? (short?)closeDate.Day : null;
         var dueDay = dto.CreditData?.BalanceDueDate is { } dueDate ? (short?)dueDate.Day : null;
 
         var account = await db.Accounts
-            .FirstOrDefaultAsync(x => x.PluggyAccountId == dto.Id, cancellationToken)
+            .FirstOrDefaultAsync(x => x.PluggyAccountId == pluggyAccountId, cancellationToken)
             .ConfigureAwait(false);
 
         if (account is null)
         {
+            if (!dto.Balance.HasValue)
+            {
+                warningsAndErrors.Add($"Account {SensitiveDataRedactor.MaskIdentifier(dto.Id)} had null balance on initial import; stored null.");
+            }
+
             account = new Account
             {
                 ConnectionId = connection.Id,
-                PluggyAccountId = dto.Id,
+                PluggyAccountId = pluggyAccountId,
                 AccountType = accountType,
-                Subtype = dto.Subtype,
-                Name = dto.Name,
-                InstitutionName = connection.ConnectorName,
+                Subtype = subtype,
+                Name = PluggyRecordMapper.Truncate(dto.Name, 200),
+                InstitutionName = PluggyRecordMapper.Truncate(connection.ConnectorName, 160),
                 Balance = dto.Balance,
                 CreditLimit = dto.CreditData?.CreditLimit,
                 AvailableCreditLimit = dto.CreditData?.AvailableCreditLimit,
-                CurrencyCode = dto.CurrencyCode,
-                LastFourDigits = dto.LastFourDigits,
+                CurrencyCode = currencyCode,
+                LastFourDigits = lastFourDigits,
                 ClosingDay = closingDay,
                 DueDay = dueDay,
                 CurrentBalanceCloseDate = dto.CreditData?.BalanceCloseDate,
                 CurrentBalanceDueDate = dto.CreditData?.BalanceDueDate,
                 IsActive = true,
+                InitialHistoryCompleted = false,
                 CreatedAtUtc = nowUtc,
                 UpdatedAtUtc = nowUtc
             };
@@ -373,18 +578,28 @@ public sealed class EfCorePluggySyncService(
         {
             account.ConnectionId = connection.Id;
             account.AccountType = accountType;
-            account.Subtype = dto.Subtype;
-            account.Name = dto.Name;
-            account.InstitutionName = connection.ConnectorName;
-            account.Balance = dto.Balance;
+            account.Subtype = subtype;
+            account.Name = PluggyRecordMapper.Truncate(dto.Name, 200);
+            account.InstitutionName = PluggyRecordMapper.Truncate(connection.ConnectorName, 160);
+            // Preserve previous balance when Pluggy omits balance on a partial payload
+            if (dto.Balance.HasValue)
+            {
+                account.Balance = dto.Balance.Value;
+            }
+            else
+            {
+                warningsAndErrors.Add($"Account {SensitiveDataRedactor.MaskIdentifier(dto.Id)} returned null balance; preserved previous balance.");
+            }
+
             account.CreditLimit = dto.CreditData?.CreditLimit ?? account.CreditLimit;
             account.AvailableCreditLimit = dto.CreditData?.AvailableCreditLimit ?? account.AvailableCreditLimit;
-            account.CurrencyCode = dto.CurrencyCode;
-            account.LastFourDigits = dto.LastFourDigits ?? account.LastFourDigits;
+            account.CurrencyCode = currencyCode;
+            account.LastFourDigits = lastFourDigits ?? account.LastFourDigits;
             account.ClosingDay = closingDay ?? account.ClosingDay;
             account.DueDay = dueDay ?? account.DueDay;
             account.CurrentBalanceCloseDate = dto.CreditData?.BalanceCloseDate ?? account.CurrentBalanceCloseDate;
             account.CurrentBalanceDueDate = dto.CreditData?.BalanceDueDate ?? account.CurrentBalanceDueDate;
+            account.IsActive = true;
             account.UpdatedAtUtc = nowUtc;
         }
 
@@ -398,7 +613,7 @@ public sealed class EfCorePluggySyncService(
         IReadOnlyList<PluggyBillDto> billDtos,
         DateOnly todayInSaoPaulo,
         DateTimeOffset nowUtc,
-        Dictionary<string, Bill> billMapByPluggyId,
+        List<string> warningsAndErrors,
         CancellationToken cancellationToken)
     {
         var existingBills = await db.Bills
@@ -411,6 +626,16 @@ public sealed class EfCorePluggySyncService(
 
         foreach (var dto in billDtos)
         {
+            var billId = PluggyRecordMapper.Truncate(dto.Id, 64);
+            var billCurrency = PluggyRecordMapper.Truncate(
+                string.IsNullOrWhiteSpace(dto.CurrencyCode) ? account.CurrencyCode : dto.CurrencyCode.Trim().ToUpperInvariant(),
+                8);
+
+            if (!dto.TotalAmount.HasValue)
+            {
+                warningsAndErrors.Add($"Bill {SensitiveDataRedactor.MaskIdentifier(billId)} returned null totalAmount; not marking as paid.");
+            }
+
             var status = PluggyRecordMapper.DetermineBillStatus(
                 dto,
                 account.CurrentBalanceDueDate,
@@ -418,15 +643,15 @@ public sealed class EfCorePluggySyncService(
                 hasPaymentMatched: false,
                 todayInSaoPaulo);
 
-            if (!existingBills.TryGetValue(dto.Id, out var bill))
+            if (!existingBills.TryGetValue(billId, out var bill))
             {
                 bill = new Bill
                 {
                     AccountId = account.Id,
-                    PluggyBillId = dto.Id,
+                    PluggyBillId = billId,
                     TotalAmount = dto.TotalAmount,
                     MinimumPaymentAmount = dto.MinimumPaymentAmount,
-                    CurrencyCode = dto.CurrencyCode,
+                    CurrencyCode = billCurrency,
                     ClosingDate = dto.ClosingDate,
                     DueDate = dto.DueDate,
                     Status = status,
@@ -434,30 +659,33 @@ public sealed class EfCorePluggySyncService(
                     UpdatedAtUtc = nowUtc
                 };
                 db.Bills.Add(bill);
-                existingBills[dto.Id] = bill;
+                existingBills[billId] = bill;
                 created++;
             }
-            else if (bill.TotalAmount != dto.TotalAmount ||
-                     bill.MinimumPaymentAmount != dto.MinimumPaymentAmount ||
-                     bill.ClosingDate != dto.ClosingDate ||
-                     bill.DueDate != dto.DueDate ||
-                     (!string.Equals(bill.Status, "paid", StringComparison.OrdinalIgnoreCase) && bill.Status != status))
+            else
             {
-                bill.TotalAmount = dto.TotalAmount;
-                bill.MinimumPaymentAmount = dto.MinimumPaymentAmount;
-                bill.CurrencyCode = dto.CurrencyCode;
-                bill.ClosingDate = dto.ClosingDate;
-                bill.DueDate = dto.DueDate;
-                if (!string.Equals(bill.Status, "paid", StringComparison.OrdinalIgnoreCase))
+                var nextTotal = dto.TotalAmount ?? bill.TotalAmount;
+                if (bill.TotalAmount != nextTotal ||
+                    bill.MinimumPaymentAmount != dto.MinimumPaymentAmount ||
+                    !string.Equals(bill.CurrencyCode, billCurrency, StringComparison.Ordinal) ||
+                    bill.ClosingDate != dto.ClosingDate ||
+                    bill.DueDate != dto.DueDate ||
+                    (!string.Equals(bill.Status, "paid", StringComparison.OrdinalIgnoreCase) && bill.Status != status))
                 {
-                    bill.Status = status;
+                    bill.TotalAmount = nextTotal;
+                    bill.MinimumPaymentAmount = dto.MinimumPaymentAmount;
+                    bill.CurrencyCode = billCurrency;
+                    bill.ClosingDate = dto.ClosingDate;
+                    bill.DueDate = dto.DueDate;
+                    if (!string.Equals(bill.Status, "paid", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bill.Status = status;
+                    }
+
+                    bill.UpdatedAtUtc = nowUtc;
+                    updated++;
                 }
-
-                bill.UpdatedAtUtc = nowUtc;
-                updated++;
             }
-
-            billMapByPluggyId[dto.Id] = bill;
         }
 
         await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
@@ -468,7 +696,7 @@ public sealed class EfCorePluggySyncService(
         ParabellumDbContext db,
         Account account,
         IReadOnlyList<PluggyTransactionDto> incomingDtos,
-        Dictionary<string, Bill> billMapByPluggyId,
+        Dictionary<string, Bill> allAccountBillsByPluggyId,
         DateOnly? windowFromDate,
         DateOnly todayInSaoPaulo,
         int lookbackDays,
@@ -477,7 +705,7 @@ public sealed class EfCorePluggySyncService(
     {
         _ = lookbackDays;
         var incomingPluggyIds = incomingDtos
-            .Select(x => x.Id)
+            .Select(x => PluggyRecordMapper.Truncate(x.Id, 64))
             .ToHashSet(StringComparer.Ordinal);
 
         var minLookupDate = (incomingDtos.Count > 0
@@ -505,17 +733,25 @@ public sealed class EfCorePluggySyncService(
 
         foreach (var dto in incomingDtos)
         {
+            var txId = PluggyRecordMapper.Truncate(dto.Id, 64);
             var businessDate = BrazilTime.ToBusinessDate(dto.OccurredAt);
             var signedAmount = PluggyRecordMapper.NormalizeSignedAmount(account.AccountType, dto.Amount, dto.Type);
-            var normalizedMerchant = TransactionFingerprint.NormalizeMerchant(
-                dto.MerchantName ?? dto.MerchantBusinessName,
-                dto.Description);
+            var normalizedMerchant = PluggyRecordMapper.Truncate(
+                TransactionFingerprint.NormalizeMerchant(
+                    dto.MerchantName ?? dto.MerchantBusinessName,
+                    dto.Description),
+                200);
             var dedupHash = TransactionFingerprint.ComputeDedupHash(
                 account.Id,
                 signedAmount,
                 normalizedMerchant,
                 dto.Description);
             var status = PluggyRecordMapper.MapTransactionStatus(dto.Status);
+            var currencyCode = dto.IsAmountInAccountCurrency
+                ? account.CurrencyCode
+                : PluggyRecordMapper.Truncate(
+                    string.IsNullOrWhiteSpace(dto.CurrencyCode) ? account.CurrencyCode : dto.CurrencyCode.Trim().ToUpperInvariant(),
+                    8);
             var (installmentCurrent, installmentTotal) = TransactionFingerprint.DetectInstallments(
                 dto.CreditCardMetadata?.InstallmentNumber,
                 dto.CreditCardMetadata?.TotalInstallments,
@@ -529,20 +765,29 @@ public sealed class EfCorePluggySyncService(
 
             Guid? resolvedBillId = null;
             if (!string.IsNullOrWhiteSpace(dto.CreditCardMetadata?.BillId) &&
-                billMapByPluggyId.TryGetValue(dto.CreditCardMetadata.BillId, out var linkedBill))
+                allAccountBillsByPluggyId.TryGetValue(PluggyRecordMapper.Truncate(dto.CreditCardMetadata.BillId.Trim(), 64), out var linkedBill))
             {
                 resolvedBillId = linkedBill.Id;
             }
 
-            if (!existingByPluggyId.TryGetValue(dto.Id, out var target) &&
+            if (!existingByPluggyId.TryGetValue(txId, out var target) &&
                 string.Equals(status, "posted", StringComparison.OrdinalIgnoreCase))
             {
-                target = TryFindPendingFallbackMatch(unmatchedPendingCandidates, dedupHash, signedAmount, normalizedMerchant, businessDate);
+                target = TryFindUniquePendingFallbackMatch(
+                    unmatchedPendingCandidates,
+                    dedupHash,
+                    signedAmount,
+                    normalizedMerchant,
+                    currencyCode,
+                    resolvedBillId,
+                    installmentCurrent,
+                    installmentTotal,
+                    businessDate);
                 if (target is not null)
                 {
                     unmatchedPendingCandidates.Remove(target);
                     existingByPluggyId.Remove(target.PluggyTransactionId);
-                    existingByPluggyId[dto.Id] = target;
+                    existingByPluggyId[txId] = target;
                 }
             }
 
@@ -553,16 +798,16 @@ public sealed class EfCorePluggySyncService(
                 {
                     AccountId = account.Id,
                     BillId = resolvedBillId,
-                    PluggyTransactionId = dto.Id,
+                    PluggyTransactionId = txId,
                     DedupHash = dedupHash,
                     BusinessDate = businessDate,
                     OccurredAtUtc = dto.OccurredAt.ToUniversalTime(),
-                    OriginalDescription = dto.Description,
+                    OriginalDescription = PluggyRecordMapper.Truncate(dto.Description, 512),
                     NormalizedMerchant = normalizedMerchant,
                     SignedAmount = signedAmount,
-                    CurrencyCode = dto.CurrencyCode,
-                    PluggyCategory = dto.Category,
-                    FinalCategoryName = categoryName,
+                    CurrencyCode = currencyCode,
+                    PluggyCategory = dto.Category is null ? null : PluggyRecordMapper.Truncate(dto.Category, 160),
+                    FinalCategoryName = PluggyRecordMapper.Truncate(categoryName, 120),
                     CategorySource = categorySource,
                     FlowType = flowType,
                     Status = status,
@@ -573,7 +818,7 @@ public sealed class EfCorePluggySyncService(
                 };
 
                 db.Transactions.Add(entity);
-                existingByPluggyId[dto.Id] = entity;
+                existingByPluggyId[txId] = entity;
                 created++;
                 continue;
             }
@@ -581,6 +826,8 @@ public sealed class EfCorePluggySyncService(
             if (ApplyTransactionUpdatesIfChanged(
                     target,
                     dto,
+                    txId,
+                    currencyCode,
                     resolvedBillId,
                     dedupHash,
                     businessDate,
@@ -613,26 +860,86 @@ public sealed class EfCorePluggySyncService(
         return (created, updated);
     }
 
-    private static Transaction? TryFindPendingFallbackMatch(
+    private static Transaction? TryFindUniquePendingFallbackMatch(
         List<Transaction> pendingCandidates,
         string incomingDedupHash,
         decimal signedAmount,
         string normalizedMerchant,
+        string currencyCode,
+        Guid? resolvedBillId,
+        short? installmentCurrent,
+        short? installmentTotal,
         DateOnly incomingBusinessDate)
     {
-        return pendingCandidates
+        bool IsCompatibleCandidate(Transaction candidate)
+        {
+            var deltaDays = incomingBusinessDate.DayNumber - candidate.BusinessDate.DayNumber;
+            if (deltaDays is < -1 or > 3)
+            {
+                return false;
+            }
+
+            if (!string.Equals(candidate.CurrencyCode, currencyCode, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (candidate.BillId.HasValue && resolvedBillId.HasValue && candidate.BillId.Value != resolvedBillId.Value)
+            {
+                return false;
+            }
+
+            if ((candidate.InstallmentCurrent.HasValue || installmentCurrent.HasValue) &&
+                (candidate.InstallmentCurrent != installmentCurrent || candidate.InstallmentTotal != installmentTotal))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        var exactHashMatches = pendingCandidates
             .Where(candidate =>
-                Math.Abs(incomingBusinessDate.DayNumber - candidate.BusinessDate.DayNumber) <= 3 &&
-                (string.Equals(candidate.DedupHash, incomingDedupHash, StringComparison.Ordinal) ||
-                 (candidate.SignedAmount == signedAmount &&
-                  string.Equals(candidate.NormalizedMerchant, normalizedMerchant, StringComparison.OrdinalIgnoreCase))))
+                IsCompatibleCandidate(candidate) &&
+                string.Equals(candidate.DedupHash, incomingDedupHash, StringComparison.Ordinal))
             .OrderBy(candidate => Math.Abs(incomingBusinessDate.DayNumber - candidate.BusinessDate.DayNumber))
-            .FirstOrDefault();
+            .ToList();
+
+        if (exactHashMatches.Count == 1)
+        {
+            return exactHashMatches[0];
+        }
+
+        if (exactHashMatches.Count > 1)
+        {
+            var bestDistance = Math.Abs(incomingBusinessDate.DayNumber - exactHashMatches[0].BusinessDate.DayNumber);
+            var secondDistance = Math.Abs(incomingBusinessDate.DayNumber - exactHashMatches[1].BusinessDate.DayNumber);
+            return bestDistance < secondDistance ? exactHashMatches[0] : null;
+        }
+
+        // Forbid loose fallback when merchant is generic/unknown or too short
+        if (string.Equals(normalizedMerchant, "UNKNOWN", StringComparison.OrdinalIgnoreCase) ||
+            normalizedMerchant.Length < 3)
+        {
+            return null;
+        }
+
+        // Fall back to merchant+amount only when there is a single unambiguous candidate in the settlement window
+        var looseMatches = pendingCandidates
+            .Where(candidate =>
+                IsCompatibleCandidate(candidate) &&
+                candidate.SignedAmount == signedAmount &&
+                string.Equals(candidate.NormalizedMerchant, normalizedMerchant, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        return looseMatches.Count == 1 ? looseMatches[0] : null;
     }
 
     private static bool ApplyTransactionUpdatesIfChanged(
         Transaction target,
         PluggyTransactionDto dto,
+        string txId,
+        string currencyCode,
         Guid? resolvedBillId,
         string dedupHash,
         DateOnly businessDate,
@@ -646,13 +953,14 @@ public sealed class EfCorePluggySyncService(
     {
         var changed = false;
 
-        if (!string.Equals(target.PluggyTransactionId, dto.Id, StringComparison.Ordinal))
+        if (!string.Equals(target.PluggyTransactionId, txId, StringComparison.Ordinal))
         {
-            target.PluggyTransactionId = dto.Id;
+            target.PluggyTransactionId = txId;
             changed = true;
         }
 
-        if (resolvedBillId.HasValue && target.BillId != resolvedBillId)
+        // Always reconcile BillId including clearing stale/removed links when Pluggy omits billId.
+        if (target.BillId != resolvedBillId)
         {
             target.BillId = resolvedBillId;
             changed = true;
@@ -677,9 +985,10 @@ public sealed class EfCorePluggySyncService(
             changed = true;
         }
 
-        if (!string.Equals(target.OriginalDescription, dto.Description, StringComparison.Ordinal))
+        var truncatedDescription = PluggyRecordMapper.Truncate(dto.Description, 512);
+        if (!string.Equals(target.OriginalDescription, truncatedDescription, StringComparison.Ordinal))
         {
-            target.OriginalDescription = dto.Description;
+            target.OriginalDescription = truncatedDescription;
             changed = true;
         }
 
@@ -695,9 +1004,16 @@ public sealed class EfCorePluggySyncService(
             changed = true;
         }
 
-        if (!string.Equals(target.PluggyCategory, dto.Category, StringComparison.Ordinal))
+        if (!string.Equals(target.CurrencyCode, currencyCode, StringComparison.Ordinal))
         {
-            target.PluggyCategory = dto.Category;
+            target.CurrencyCode = currencyCode;
+            changed = true;
+        }
+
+        var truncatedPluggyCategory = dto.Category is null ? null : PluggyRecordMapper.Truncate(dto.Category, 160);
+        if (!string.Equals(target.PluggyCategory, truncatedPluggyCategory, StringComparison.Ordinal))
+        {
+            target.PluggyCategory = truncatedPluggyCategory;
             changed = true;
         }
 
@@ -705,11 +1021,12 @@ public sealed class EfCorePluggySyncService(
         if (!PluggyRecordMapper.IsManualCategoryProtected(target.CategorySource) &&
             !string.Equals(target.CategorySource, "rule", StringComparison.OrdinalIgnoreCase))
         {
-            var (resolvedCategory, resolvedSource) = PluggyRecordMapper.ResolvePluggyCategory(dto.Category);
-            if (!string.Equals(target.FinalCategoryName, resolvedCategory, StringComparison.Ordinal) ||
+            var (resolvedCategory, resolvedSource) = PluggyRecordMapper.ResolvePluggyCategory(truncatedPluggyCategory);
+            var truncatedFinal = PluggyRecordMapper.Truncate(resolvedCategory, 120);
+            if (!string.Equals(target.FinalCategoryName, truncatedFinal, StringComparison.Ordinal) ||
                 !string.Equals(target.CategorySource, resolvedSource, StringComparison.Ordinal))
             {
-                target.FinalCategoryName = resolvedCategory;
+                target.FinalCategoryName = truncatedFinal;
                 target.CategorySource = resolvedSource;
                 changed = true;
             }
@@ -780,7 +1097,6 @@ public sealed class EfCorePluggySyncService(
             var paymentWindowEnd = bill.DueDate.AddDays(20);
             var matchedAmount = 0m;
 
-            // Allocate each payment to at most one bill: prefer explicit BillId links, then window matches.
             foreach (var payment in availablePayments.Where(p => !consumedPaymentIds.Contains(p.Id)))
             {
                 var explicitMatch = payment.BillId.HasValue && payment.BillId.Value == bill.Id;
@@ -796,13 +1112,13 @@ public sealed class EfCorePluggySyncService(
                 matchedAmount += payment.SignedAmount;
                 consumedPaymentIds.Add(payment.Id);
 
-                if (bill.TotalAmount > 0m && matchedAmount >= bill.TotalAmount * 0.95m)
+                if (bill.TotalAmount is > 0m && matchedAmount >= bill.TotalAmount.Value * 0.95m)
                 {
                     break;
                 }
             }
 
-            var hasPaymentMatched = bill.TotalAmount > 0m && matchedAmount >= bill.TotalAmount * 0.95m;
+            var hasPaymentMatched = bill.TotalAmount is > 0m && matchedAmount >= bill.TotalAmount.Value * 0.95m;
             var dto = new PluggyBillDto(bill.PluggyBillId, bill.DueDate, bill.ClosingDate, bill.TotalAmount, bill.CurrencyCode, bill.MinimumPaymentAmount);
             var recomputedStatus = PluggyRecordMapper.DetermineBillStatus(
                 dto,
@@ -857,7 +1173,6 @@ public sealed class EfCorePluggySyncService(
         var byId = allWindowTx.ToDictionary(x => x.Id);
         var updatedRows = 0;
 
-        // 1. Unpair previously paired transfers if counterpart vanished, changed status/amount/date, or stopped being eligible
         foreach (var tx in allWindowTx.Where(x => x.PairedTransactionId.HasValue).ToList())
         {
             if (!tx.PairedTransactionId.HasValue)
@@ -894,7 +1209,6 @@ public sealed class EfCorePluggySyncService(
             }
         }
 
-        // 2. Pair posted unpaired legs that both exhibit explicit transfer hints (including one-sided internal_transfer legs)
         var eligibleUnpaired = allWindowTx
             .Where(x => !x.PairedTransactionId.HasValue &&
                         string.Equals(x.Status, "posted", StringComparison.OrdinalIgnoreCase) &&
@@ -951,9 +1265,10 @@ public sealed class EfCorePluggySyncService(
     private static async Task PruneExpiredSyncRunsAsync(
         ParabellumDbContext db,
         int retentionDays,
+        DateTimeOffset nowUtc,
         CancellationToken cancellationToken)
     {
-        var cutoffUtc = DateTimeOffset.UtcNow.AddDays(-Math.Max(7, retentionDays));
+        var cutoffUtc = nowUtc.AddDays(-Math.Max(7, retentionDays));
         var expiredRuns = await db.SyncRuns
             .Where(x => x.StartedAtUtc < cutoffUtc)
             .ToListAsync(cancellationToken)
@@ -989,6 +1304,7 @@ public sealed class EfCorePluggySyncService(
 
     private sealed class ItemSyncCounters
     {
+        public bool ItemSynced { get; set; }
         public int AccountsProcessed { get; set; }
         public int BillsCreated { get; set; }
         public int BillsUpdated { get; set; }

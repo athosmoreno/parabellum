@@ -5,6 +5,8 @@ public enum AccountType
     Checking = 1,
     Savings = 2,
     CreditCard = 3,
+    Investment = 4,
+    Loan = 5,
     Other = 99
 }
 
@@ -22,7 +24,8 @@ public enum TransactionFlowType
     Income = 2,
     InternalTransfer = 3,
     BillPayment = 4,
-    Refund = 5
+    Refund = 5,
+    NonCashflow = 6
 }
 
 public enum TransactionStatus
@@ -45,7 +48,8 @@ public enum SyncRunStatus
     Running = 1,
     Succeeded = 2,
     Partial = 3,
-    Failed = 4
+    Failed = 4,
+    Cancelled = 5
 }
 
 public enum SyncTriggerSource

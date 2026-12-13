@@ -114,6 +114,111 @@ public sealed class PluggyHttpClientTests
         Assert.Equal(2, itemCalls);
     }
 
+    [Fact]
+    public async Task Client_ReportsWarnings_OnRepeatedCursor_NullAmount_AndTruncatesLongStrings()
+    {
+        var longDescription = new string('A', 700);
+        Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> responder = (request, _) =>
+        {
+            var path = request.RequestUri!.PathAndQuery;
+            if (request.Method == HttpMethod.Post && path == "/auth")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"apiKey":"k1"}""", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (path.StartsWith("/v2/transactions", StringComparison.Ordinal))
+            {
+                var body = $$"""
+                {
+                  "results": [
+                    {
+                      "id": "tx-missing-amount",
+                      "accountId": "acc-1",
+                      "date": "2026-12-10",
+                      "description": "NO AMOUNT",
+                      "currencyCode": "BRL",
+                      "type": "DEBIT",
+                      "status": "POSTED"
+                    },
+                    {
+                      "id": "tx-fx-converted",
+                      "accountId": "acc-1",
+                      "date": "2026-12-11",
+                      "description": "{{longDescription}}",
+                      "amount": 10.00,
+                      "amountInAccountCurrency": 55.20,
+                      "currencyCode": "USD",
+                      "type": "DEBIT",
+                      "status": "POSTED"
+                    }
+                  ],
+                  "next": "?accountId=acc-1&pageSize=500"
+                }
+                """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (path.StartsWith("/accounts", StringComparison.Ordinal))
+            {
+                const string accountsJson = """
+                {
+                  "page": 1,
+                  "totalPages": 1,
+                  "results": [
+                    { "id": "acc-null-bal", "itemId": "i1", "type": "BANK", "name": "Conta", "balance": null, "currencyCode": "BRL" }
+                  ]
+                }
+                """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(accountsJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (path.StartsWith("/bills", StringComparison.Ordinal))
+            {
+                const string billsJson = """
+                {
+                  "page": 1,
+                  "totalPages": 1,
+                  "results": [
+                    { "id": "bill-null-total", "dueDate": "2026-12-20", "totalAmount": null, "totalAmountCurrencyCode": "BRL" }
+                  ]
+                }
+                """;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(billsJson, Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        using var provider = BuildPluggyTestContainer(responder);
+        var client = provider.GetRequiredService<PluggyHttpClient>();
+
+        var txResult = await client.GetTransactionsWithWarningsAsync("acc-1", fromDate: null);
+        Assert.Single(txResult.Items);
+        Assert.Equal(512, txResult.Items[0].Description.Length);
+        Assert.Equal("BRL", txResult.Items[0].CurrencyCode);
+        Assert.Equal(55.20m, txResult.Items[0].Amount);
+        Assert.Contains(txResult.Warnings, w => w.Contains("missing amount", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(txResult.Warnings, w => w.Contains("Repeated cursor", StringComparison.OrdinalIgnoreCase));
+
+        var accounts = await client.GetAccountsAsync("i1");
+        Assert.Null(Assert.Single(accounts).Balance);
+
+        var bills = await client.GetBillsAsync("acc-1");
+        Assert.Null(Assert.Single(bills).TotalAmount);
+    }
+
     private static ServiceProvider BuildPluggyTestContainer(
         Func<HttpRequestMessage, CancellationToken, HttpResponseMessage> responder)
     {

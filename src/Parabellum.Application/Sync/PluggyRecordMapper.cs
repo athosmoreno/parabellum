@@ -7,25 +7,53 @@ public static class PluggyRecordMapper
 {
     public static string MapAccountType(string? rawType, string? rawSubtype)
     {
-        if (string.Equals(rawType, "CREDIT", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(rawSubtype, "CREDIT_CARD", StringComparison.OrdinalIgnoreCase))
+        var typeUpper = rawType?.Trim().ToUpperInvariant() ?? string.Empty;
+        var subtypeUpper = rawSubtype?.Trim().ToUpperInvariant() ?? string.Empty;
+
+        if (ContainsAny(typeUpper, "INVEST", "FIXED_INCOME", "MUTUAL_FUND", "SECURITY", "EQUITY", "TREASURY", "ETF", "COE") ||
+            ContainsAny(subtypeUpper, "INVEST", "FIXED_INCOME", "MUTUAL_FUND", "SECURITY", "EQUITY", "TREASURY", "ETF", "COE"))
+        {
+            return "investment";
+        }
+
+        if (ContainsAny(typeUpper, "LOAN", "FINANC", "MORTGAGE", "OVERDRAFT") ||
+            ContainsAny(subtypeUpper, "LOAN", "FINANC", "MORTGAGE", "OVERDRAFT"))
+        {
+            return "loan";
+        }
+
+        if (string.Equals(typeUpper, "CREDIT", StringComparison.Ordinal) ||
+            string.Equals(subtypeUpper, "CREDIT_CARD", StringComparison.Ordinal))
         {
             return "credit_card";
         }
 
-        if (string.Equals(rawSubtype, "SAVINGS_ACCOUNT", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(subtypeUpper, "SAVINGS_ACCOUNT", StringComparison.Ordinal))
         {
             return "savings";
         }
 
-        if (string.Equals(rawType, "BANK", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(rawSubtype, "CHECKING_ACCOUNT", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(rawSubtype, "PAYMENT_ACCOUNT", StringComparison.OrdinalIgnoreCase))
+        if (string.Equals(typeUpper, "BANK", StringComparison.Ordinal) ||
+            string.Equals(subtypeUpper, "CHECKING_ACCOUNT", StringComparison.Ordinal) ||
+            string.Equals(subtypeUpper, "PAYMENT_ACCOUNT", StringComparison.Ordinal))
         {
             return "checking";
         }
 
         return "other";
+    }
+
+    private static bool ContainsAny(string source, params string[] tokens)
+    {
+        foreach (var token in tokens)
+        {
+            if (source.Contains(token, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static decimal NormalizeSignedAmount(string accountType, decimal rawAmount, string? pluggyTransactionType)
@@ -59,7 +87,7 @@ public static class PluggyRecordMapper
     public static string DetermineBillStatus(
         PluggyBillDto bill,
         DateOnly? activeAccountDueDate,
-        decimal currentAccountBalance,
+        decimal? currentAccountBalance,
         bool hasPaymentMatched,
         DateOnly todayInSaoPaulo)
     {
@@ -73,7 +101,7 @@ public static class PluggyRecordMapper
             return "open";
         }
 
-        if (bill.TotalAmount <= 0m || hasPaymentMatched)
+        if (bill.TotalAmount is <= 0m || hasPaymentMatched)
         {
             return "paid";
         }
@@ -87,7 +115,7 @@ public static class PluggyRecordMapper
         // historical statements older than the active due date retain their original statement total in Pluggy after payment.
         if (activeAccountDueDate.HasValue)
         {
-            if (bill.DueDate == activeAccountDueDate.Value && currentAccountBalance > 0m)
+            if (bill.DueDate == activeAccountDueDate.Value && currentAccountBalance is > 0m)
             {
                 return "overdue";
             }
@@ -105,6 +133,53 @@ public static class PluggyRecordMapper
 
         return "closed";
     }
+
+    public static bool IsItemHealthyForSync(PluggyItemDto item, DateTimeOffset? nowUtc = null)
+    {
+        if (!string.IsNullOrWhiteSpace(item.ErrorCode))
+        {
+            return false;
+        }
+
+        var referenceNow = nowUtc ?? DateTimeOffset.UtcNow;
+        if (item.ConsentExpiresAt.HasValue && item.ConsentExpiresAt.Value <= referenceNow)
+        {
+            return false;
+        }
+
+        var status = item.Status.ToUpperInvariant();
+        if (status is "LOGIN_ERROR" or "OUTDATED" or "WAITING_USER_INPUT" or "WAITING_USER_ACTION" or "ERROR")
+        {
+            return false;
+        }
+
+        var execStatus = item.ExecutionStatus?.ToUpperInvariant();
+        if (!string.IsNullOrWhiteSpace(execStatus) &&
+            ContainsAny(
+                execStatus,
+                "ERROR",
+                "EXPIRED",
+                "REVOKED",
+                "INVALID_CREDENTIALS",
+                "TIMEOUT",
+                "LOCKED",
+                "NOT_GRANTED",
+                "SITE_NOT_AVAILABLE",
+                "USER_INPUT"))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    public static string Truncate(string value, int maxLength)
+        => value.Length <= maxLength ? value : value[..maxLength];
+
+    public static string SanitizeUpstreamErrorMessage(string? errorCode)
+        => string.IsNullOrWhiteSpace(errorCode)
+            ? "Upstream synchronization error"
+            : $"Upstream item error ({Truncate(errorCode.Trim(), 64)})";
 
     public static bool IsManualCategoryProtected(string? categorySource)
         => string.Equals(categorySource, "manual_notion", StringComparison.OrdinalIgnoreCase) ||

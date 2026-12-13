@@ -1,5 +1,8 @@
+using System.Diagnostics.Metrics;
+using Parabellum.Application.Pluggy;
 using Parabellum.Application.Sync;
 using Parabellum.Domain.Services;
+using Parabellum.Domain.Telemetry;
 using Parabellum.Infrastructure.Pluggy;
 using Xunit;
 
@@ -155,5 +158,102 @@ public sealed class TransactionFingerprintAndMapperTests
         var lateUtcParsed = PluggyHttpClient.ParseFlexibleTimestamp("2026-05-11T01:30:00Z");
         Assert.NotNull(lateUtcParsed);
         Assert.Equal(new DateOnly(2026, 5, 10), BrazilTime.ToBusinessDate(lateUtcParsed.Value));
+    }
+
+    [Theory]
+    [InlineData("INVESTMENT", "FIXED_INCOME", "investment")]
+    [InlineData("BANK", "INVESTMENT", "investment")]
+    [InlineData("LOAN", "PERSONAL_LOAN", "loan")]
+    [InlineData("BANK", "LOAN_ACCOUNT", "loan")]
+    [InlineData("CREDIT", "CREDIT_CARD", "credit_card")]
+    [InlineData("BANK", "CHECKING_ACCOUNT", "checking")]
+    public void MapAccountType_ClassifiesInvestmentsAndLoansSeparatelyFromChecking(
+        string rawType,
+        string rawSubtype,
+        string expected)
+    {
+        Assert.Equal(expected, PluggyRecordMapper.MapAccountType(rawType, rawSubtype));
+    }
+
+    [Theory]
+    [InlineData("investment", 5000.00, "RENDIMENTO CDB", "non_cashflow")]
+    [InlineData("loan", -1200.00, "PARCELA EMPRESTIMO", "non_cashflow")]
+    [InlineData("other", 100.00, "CREDITO DIVERSO", "non_cashflow")]
+    public void ClassifyInitialFlowType_MarksInvestmentAndLoanAsNonCashflow(
+        string accountType,
+        decimal signedAmount,
+        string description,
+        string expected)
+    {
+        Assert.Equal(expected, TransactionFingerprint.ClassifyInitialFlowType(accountType, signedAmount, description, null));
+    }
+
+    [Fact]
+    public void IsItemHealthyForSync_RejectsExpiredConsentAndErrorCode()
+    {
+        var now = new DateTimeOffset(2026, 12, 12, 18, 0, 0, TimeSpan.Zero);
+        var expired = new PluggyItemDto("item-1", "Banco", "UPDATED", "SUCCESS", now, now.AddMinutes(-1), null, null);
+        var errored = new PluggyItemDto("item-2", "Banco", "UPDATED", "SUCCESS", now, now.AddDays(30), "SOME_ERR", "msg");
+        var healthy = new PluggyItemDto("item-3", "Banco", "UPDATED", "SUCCESS", now, now.AddDays(30), null, null);
+
+        Assert.False(PluggyRecordMapper.IsItemHealthyForSync(expired, now));
+        Assert.False(PluggyRecordMapper.IsItemHealthyForSync(errored, now));
+        Assert.True(PluggyRecordMapper.IsItemHealthyForSync(healthy, now));
+    }
+
+    [Fact]
+    public void DetermineBillStatus_DoesNotMarkNullTotalAmountBillAsPaid()
+    {
+        var bill = new PluggyBillDto("bill-null", new DateOnly(2026, 12, 10), new DateOnly(2026, 12, 3), null, "BRL", null);
+        var status = PluggyRecordMapper.DetermineBillStatus(
+            bill,
+            activeAccountDueDate: new DateOnly(2026, 12, 10),
+            currentAccountBalance: 1000m,
+            hasPaymentMatched: false,
+            todayInSaoPaulo: new DateOnly(2026, 12, 12));
+
+        Assert.Equal("overdue", status);
+    }
+
+    [Fact]
+    public void LastSuccessfulSyncAgeSeconds_UsesConfiguredTimeProvider()
+    {
+        var syncTime = new DateTimeOffset(2026, 12, 12, 12, 0, 0, TimeSpan.Zero);
+        var fakeTime = new FixedTimeProvider(syncTime.AddSeconds(42));
+        ParabellumDiagnostics.ConfigureTimeProvider(fakeTime);
+        ParabellumDiagnostics.RecordSuccessfulSyncTimestamp(syncTime);
+
+        try
+        {
+            double? observed = null;
+            using var listener = new MeterListener();
+            listener.InstrumentPublished = (instrument, meterListener) =>
+            {
+                if (instrument.Name == "parabellum.sync.last_success_age_seconds")
+                {
+                    meterListener.EnableMeasurementEvents(instrument);
+                }
+            };
+            listener.SetMeasurementEventCallback<double>((instrument, measurement, _, _) =>
+            {
+                if (instrument.Name == "parabellum.sync.last_success_age_seconds")
+                {
+                    observed = measurement;
+                }
+            });
+            listener.Start();
+            listener.RecordObservableInstruments();
+
+            Assert.Equal(42d, observed);
+        }
+        finally
+        {
+            ParabellumDiagnostics.ConfigureTimeProvider(TimeProvider.System);
+        }
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
     }
 }

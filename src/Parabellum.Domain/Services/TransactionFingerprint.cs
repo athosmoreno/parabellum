@@ -82,6 +82,16 @@ public static partial class TransactionFingerprint
         string? rawDescription,
         string? operationType)
     {
+        var isCashflowAccount =
+            string.Equals(accountType, "checking", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(accountType, "savings", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(accountType, "credit_card", StringComparison.OrdinalIgnoreCase);
+
+        if (!isCashflowAccount)
+        {
+            return "non_cashflow";
+        }
+
         var normalizedUpper = NormalizeForHash(rawDescription ?? string.Empty);
 
         if (BillPaymentDescriptionRegex().IsMatch(normalizedUpper))

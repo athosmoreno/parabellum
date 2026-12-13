@@ -28,7 +28,7 @@ public sealed record PluggyAccountDto(
     string Name,
     string? MarketingName,
     string? LastFourDigits,
-    decimal Balance,
+    decimal? Balance,
     string CurrencyCode,
     PluggyCreditDataDto? CreditData);
 
@@ -36,7 +36,7 @@ public sealed record PluggyBillDto(
     string Id,
     DateOnly DueDate,
     DateOnly? ClosingDate,
-    decimal TotalAmount,
+    decimal? TotalAmount,
     string CurrencyCode,
     decimal? MinimumPaymentAmount);
 
@@ -60,7 +60,13 @@ public sealed record PluggyTransactionDto(
     string? OperationType,
     string? MerchantName,
     string? MerchantBusinessName,
-    PluggyCreditCardMetadataDto? CreditCardMetadata);
+    PluggyCreditCardMetadataDto? CreditCardMetadata,
+    bool IsAmountInAccountCurrency = false);
+
+public sealed record PluggyFetchResult<T>(
+    IReadOnlyList<T> Items,
+    IReadOnlyList<string> Warnings,
+    bool IsTruncated = false);
 
 public interface IPluggyClient
 {
@@ -71,4 +77,20 @@ public interface IPluggyClient
         string accountId,
         DateOnly? fromDate,
         CancellationToken cancellationToken = default);
+
+    async Task<PluggyFetchResult<PluggyAccountDto>> GetAccountsWithWarningsAsync(
+        string itemId,
+        CancellationToken cancellationToken = default)
+        => new(await GetAccountsAsync(itemId, cancellationToken).ConfigureAwait(false), []);
+
+    async Task<PluggyFetchResult<PluggyBillDto>> GetBillsWithWarningsAsync(
+        string accountId,
+        CancellationToken cancellationToken = default)
+        => new(await GetBillsAsync(accountId, cancellationToken).ConfigureAwait(false), []);
+
+    async Task<PluggyFetchResult<PluggyTransactionDto>> GetTransactionsWithWarningsAsync(
+        string accountId,
+        DateOnly? fromDate,
+        CancellationToken cancellationToken = default)
+        => new(await GetTransactionsAsync(accountId, fromDate, cancellationToken).ConfigureAwait(false), []);
 }

@@ -23,7 +23,7 @@ public sealed record ConnectionStatusItem(
     string Status,
     string? ExecutionStatus,
     DateTimeOffset? LastPluggyUpdatedAtUtc,
-    DateTimeOffset LastSyncedAtUtc,
+    DateTimeOffset? LastSyncedAtUtc,
     DateTimeOffset? ConsentExpiresAtUtc,
     int? DaysUntilConsentExpiry,
     int AccountsCount,
@@ -51,3 +51,5 @@ public interface ISystemStatusService
 {
     Task<SystemStatusReport> GetStatusAsync(CancellationToken cancellationToken = default);
 }
+
+public sealed class SyncAlreadyRunningException(string message) : Exception(message);

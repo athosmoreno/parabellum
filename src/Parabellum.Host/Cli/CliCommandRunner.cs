@@ -13,6 +13,8 @@ public static class CliExitCodes
     public const int Success = 0;
     public const int RuntimeError = 1;
     public const int InvalidArgumentsOrConfiguration = 2;
+    public const int LockContended = 3;
+    public const int PartialSuccess = 4;
 }
 
 public sealed class CliCommandRunner(IServiceProvider services)
@@ -55,10 +57,15 @@ public sealed class CliCommandRunner(IServiceProvider services)
             await stderr.WriteLineAsync($"Erro de configuração: {SensitiveDataRedactor.Redact(string.Join("; ", ex.Failures))}").ConfigureAwait(false);
             return CliExitCodes.InvalidArgumentsOrConfiguration;
         }
+        catch (SyncAlreadyRunningException ex)
+        {
+            await stderr.WriteLineAsync($"Sincronização já em andamento: {SensitiveDataRedactor.Redact(ex.Message)}").ConfigureAwait(false);
+            return CliExitCodes.LockContended;
+        }
         catch (InvalidOperationException ex)
         {
             await stderr.WriteLineAsync($"Erro operacional: {SensitiveDataRedactor.Redact(ex.Message)}").ConfigureAwait(false);
-            return CliExitCodes.InvalidArgumentsOrConfiguration;
+            return CliExitCodes.RuntimeError;
         }
         catch (Exception ex)
         {
@@ -132,9 +139,12 @@ public sealed class CliCommandRunner(IServiceProvider services)
             }
         }
 
-        return string.Equals(result.Status, "failed", StringComparison.OrdinalIgnoreCase)
-            ? CliExitCodes.RuntimeError
-            : CliExitCodes.Success;
+        return result.Status.ToLowerInvariant() switch
+        {
+            "succeeded" => CliExitCodes.Success,
+            "partial" => CliExitCodes.PartialSuccess,
+            _ => CliExitCodes.RuntimeError
+        };
     }
 
     private async Task<int> HandleStatusAsync(TextWriter stdout, CancellationToken cancellationToken)
@@ -279,7 +289,8 @@ public sealed class CliCommandRunner(IServiceProvider services)
         writer.WriteLine("  dotnet Parabellum.Host.dll                 Inicia o Worker em segundo plano (agendador)");
         writer.WriteLine("  dotnet Parabellum.Host.dll db migrate      Aplica migrações EF Core, views SQL e RLS no Supabase");
         writer.WriteLine("  dotnet Parabellum.Host.dll sync            Executa sincronização incremental com Meu Pluggy");
-        writer.WriteLine("  dotnet Parabellum.Host.dll sync --full     Importa todo o histórico disponível das contas");
+        writer.WriteLine("  dotnet Parabellum.Host.dll sync --full       Importa todo o histórico disponível das contas");
+        writer.WriteLine("  dotnet Parabellum.Host.dll sync --no-migrate Pula AutoMigrateOnStartup nesta execução");
         writer.WriteLine("  dotnet Parabellum.Host.dll status          Exibe saúde das conexões, consentimento e uso do banco");
         writer.WriteLine("  dotnet Parabellum.Host.dll config show     Exibe configurações ativas (sem segredos)");
         writer.WriteLine("  dotnet Parabellum.Host.dll config validate Valida variáveis obrigatórias para produção");

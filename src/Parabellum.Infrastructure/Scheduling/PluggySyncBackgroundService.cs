@@ -65,9 +65,26 @@ public sealed class PluggySyncBackgroundService(
 
             try
             {
-                await syncService
+                var result = await syncService
                     .SynchronizeAsync(new SyncRequest("schedule", FullHistory: false), stoppingToken)
                     .ConfigureAwait(false);
+
+                if (string.Equals(result.Status, "partial", StringComparison.OrdinalIgnoreCase))
+                {
+                    logger.LogError(
+                        "Scheduled Pluggy synchronization completed with PARTIAL status ({WarningCount} warning(s)/error(s)).",
+                        result.WarningsAndErrors.Count);
+                }
+                else if (string.Equals(result.Status, "failed", StringComparison.OrdinalIgnoreCase))
+                {
+                    logger.LogError(
+                        "Scheduled Pluggy synchronization FAILED ({WarningCount} warning(s)/error(s)).",
+                        result.WarningsAndErrors.Count);
+                }
+            }
+            catch (SyncAlreadyRunningException ex)
+            {
+                logger.LogInformation("Skipping scheduled sync cycle: {Reason}", ex.Message);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

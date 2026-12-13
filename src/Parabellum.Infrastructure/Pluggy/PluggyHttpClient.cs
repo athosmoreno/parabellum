@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Parabellum.Application.Pluggy;
+using Parabellum.Application.Sync;
 using Parabellum.Domain.Services;
 
 namespace Parabellum.Infrastructure.Pluggy;
@@ -34,25 +35,42 @@ public sealed class PluggyHttpClient(
             throw new InvalidOperationException($"Pluggy returned an invalid item payload for {SensitiveDataRedactor.MaskIdentifier(itemId)}.");
         }
 
+        var errorCode = string.IsNullOrWhiteSpace(wire.Error?.Code)
+            ? null
+            : PluggyRecordMapper.Truncate(wire.Error.Code.Trim(), 128);
+
         return new PluggyItemDto(
-            Id: wire.Id,
-            ConnectorName: string.IsNullOrWhiteSpace(wire.Connector?.Name) ? "Meu Pluggy" : wire.Connector.Name.Trim(),
-            Status: string.IsNullOrWhiteSpace(wire.Status) ? "UNKNOWN" : wire.Status.Trim(),
-            ExecutionStatus: wire.ExecutionStatus?.Trim(),
+            Id: PluggyRecordMapper.Truncate(wire.Id.Trim(), 64),
+            ConnectorName: PluggyRecordMapper.Truncate(
+                string.IsNullOrWhiteSpace(wire.Connector?.Name) ? "Meu Pluggy" : wire.Connector.Name.Trim(),
+                160),
+            Status: PluggyRecordMapper.Truncate(
+                string.IsNullOrWhiteSpace(wire.Status) ? "UNKNOWN" : wire.Status.Trim(),
+                64),
+            ExecutionStatus: wire.ExecutionStatus is null ? null : PluggyRecordMapper.Truncate(wire.ExecutionStatus.Trim(), 64),
             LastUpdatedAt: ParseFlexibleTimestamp(wire.LastUpdatedAt),
             ConsentExpiresAt: ParseFlexibleTimestamp(wire.ConsentExpiresAt),
-            ErrorCode: wire.Error?.Code?.Trim(),
-            ErrorMessage: SensitiveDataRedactor.Redact(wire.Error?.Message));
+            ErrorCode: errorCode,
+            ErrorMessage: errorCode is null && string.IsNullOrWhiteSpace(wire.Error?.Message)
+                ? null
+                : PluggyRecordMapper.SanitizeUpstreamErrorMessage(errorCode));
     }
 
     public async Task<IReadOnlyList<PluggyAccountDto>> GetAccountsAsync(
+        string itemId,
+        CancellationToken cancellationToken = default)
+        => (await GetAccountsWithWarningsAsync(itemId, cancellationToken).ConfigureAwait(false)).Items;
+
+    public async Task<PluggyFetchResult<PluggyAccountDto>> GetAccountsWithWarningsAsync(
         string itemId,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(itemId);
 
         var accounts = new List<PluggyAccountDto>();
+        var warnings = new List<string>();
         var currentPage = 1;
+        var truncated = false;
 
         while (currentPage <= MaxPaginationPagesGuard)
         {
@@ -67,7 +85,9 @@ public sealed class PluggyHttpClient(
                 {
                     if (string.IsNullOrWhiteSpace(raw.Id))
                     {
-                        logger.LogWarning("Skipping Pluggy account entry without an id on item {MaskedItemId}.", SensitiveDataRedactor.MaskIdentifier(itemId));
+                        var warning = $"Skipped account entry without id on item {SensitiveDataRedactor.MaskIdentifier(itemId)}.";
+                        warnings.Add(warning);
+                        logger.LogWarning("{Warning}", warning);
                         continue;
                     }
 
@@ -84,16 +104,18 @@ public sealed class PluggyHttpClient(
                             Status: raw.CreditData.Status?.Trim());
 
                     accounts.Add(new PluggyAccountDto(
-                        Id: raw.Id.Trim(),
-                        ItemId: string.IsNullOrWhiteSpace(raw.ItemId) ? itemId.Trim() : raw.ItemId.Trim(),
+                        Id: PluggyRecordMapper.Truncate(raw.Id.Trim(), 64),
+                        ItemId: PluggyRecordMapper.Truncate(string.IsNullOrWhiteSpace(raw.ItemId) ? itemId.Trim() : raw.ItemId.Trim(), 64),
                         Type: string.IsNullOrWhiteSpace(raw.Type) ? "BANK" : raw.Type.Trim(),
-                        Subtype: raw.Subtype?.Trim(),
-                        Name: !string.IsNullOrWhiteSpace(raw.Name)
-                            ? raw.Name.Trim()
-                            : raw.MarketingName?.Trim() ?? "Conta",
+                        Subtype: raw.Subtype is null ? null : PluggyRecordMapper.Truncate(raw.Subtype.Trim(), 64),
+                        Name: PluggyRecordMapper.Truncate(
+                            !string.IsNullOrWhiteSpace(raw.Name)
+                                ? raw.Name.Trim()
+                                : raw.MarketingName?.Trim() ?? "Conta",
+                            200),
                         MarketingName: raw.MarketingName?.Trim(),
                         LastFourDigits: SensitiveDataRedactor.ExtractLastFourDigits(raw.Number),
-                        Balance: raw.Balance ?? 0m,
+                        Balance: raw.Balance,
                         CurrencyCode: NormalizeCurrency(raw.CurrencyCode),
                         CreditData: creditData));
                 }
@@ -106,19 +128,35 @@ public sealed class PluggyHttpClient(
             }
 
             currentPage++;
+            if (currentPage > MaxPaginationPagesGuard)
+            {
+                truncated = true;
+            }
         }
 
-        return accounts;
+        if (truncated)
+        {
+            warnings.Add($"Accounts pagination truncated at {MaxPaginationPagesGuard} pages for item {SensitiveDataRedactor.MaskIdentifier(itemId)}.");
+        }
+
+        return new PluggyFetchResult<PluggyAccountDto>(accounts, warnings, IsTruncated: truncated);
     }
 
     public async Task<IReadOnlyList<PluggyBillDto>> GetBillsAsync(
+        string accountId,
+        CancellationToken cancellationToken = default)
+        => (await GetBillsWithWarningsAsync(accountId, cancellationToken).ConfigureAwait(false)).Items;
+
+    public async Task<PluggyFetchResult<PluggyBillDto>> GetBillsWithWarningsAsync(
         string accountId,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(accountId);
 
         var bills = new List<PluggyBillDto>();
+        var warnings = new List<string>();
         var currentPage = 1;
+        var truncated = false;
 
         while (currentPage <= MaxPaginationPagesGuard)
         {
@@ -134,17 +172,17 @@ public sealed class PluggyHttpClient(
                     var dueDate = ParseFlexibleDateOnly(raw.DueDate);
                     if (string.IsNullOrWhiteSpace(raw.Id) || dueDate is null)
                     {
-                        logger.LogWarning(
-                            "Skipping Pluggy bill entry with missing id or dueDate on account {MaskedAccountId}.",
-                            SensitiveDataRedactor.MaskIdentifier(accountId));
+                        var warning = $"Skipped bill entry with missing id or dueDate on account {SensitiveDataRedactor.MaskIdentifier(accountId)}.";
+                        warnings.Add(warning);
+                        logger.LogWarning("{Warning}", warning);
                         continue;
                     }
 
                     bills.Add(new PluggyBillDto(
-                        Id: raw.Id.Trim(),
+                        Id: PluggyRecordMapper.Truncate(raw.Id.Trim(), 64),
                         DueDate: dueDate.Value,
                         ClosingDate: ParseFlexibleDateOnly(raw.BillClosingDate),
-                        TotalAmount: raw.TotalAmount ?? 0m,
+                        TotalAmount: raw.TotalAmount,
                         CurrencyCode: NormalizeCurrency(raw.TotalAmountCurrencyCode),
                         MinimumPaymentAmount: raw.MinimumPaymentAmount));
                 }
@@ -157,12 +195,27 @@ public sealed class PluggyHttpClient(
             }
 
             currentPage++;
+            if (currentPage > MaxPaginationPagesGuard)
+            {
+                truncated = true;
+            }
         }
 
-        return bills;
+        if (truncated)
+        {
+            warnings.Add($"Bills pagination truncated at {MaxPaginationPagesGuard} pages for account {SensitiveDataRedactor.MaskIdentifier(accountId)}.");
+        }
+
+        return new PluggyFetchResult<PluggyBillDto>(bills, warnings, IsTruncated: truncated);
     }
 
     public async Task<IReadOnlyList<PluggyTransactionDto>> GetTransactionsAsync(
+        string accountId,
+        DateOnly? fromDate,
+        CancellationToken cancellationToken = default)
+        => (await GetTransactionsWithWarningsAsync(accountId, fromDate, cancellationToken).ConfigureAwait(false)).Items;
+
+    public async Task<PluggyFetchResult<PluggyTransactionDto>> GetTransactionsWithWarningsAsync(
         string accountId,
         DateOnly? fromDate,
         CancellationToken cancellationToken = default)
@@ -170,18 +223,30 @@ public sealed class PluggyHttpClient(
         ArgumentException.ThrowIfNullOrWhiteSpace(accountId);
 
         var transactions = new List<PluggyTransactionDto>();
+        var warnings = new List<string>();
         var visitedPaths = new HashSet<string>(StringComparer.Ordinal);
 
         var currentPath = BuildInitialTransactionsPath(accountId.Trim(), fromDate);
         var pageCount = 0;
+        var truncated = false;
 
-        while (!string.IsNullOrWhiteSpace(currentPath) && pageCount < MaxPaginationPagesGuard)
+        while (!string.IsNullOrWhiteSpace(currentPath))
         {
+            if (pageCount >= MaxPaginationPagesGuard)
+            {
+                var warning = $"Transactions pagination truncated at {MaxPaginationPagesGuard} pages for account {SensitiveDataRedactor.MaskIdentifier(accountId)}.";
+                warnings.Add(warning);
+                logger.LogWarning("{Warning}", warning);
+                truncated = true;
+                break;
+            }
+
             if (!visitedPaths.Add(currentPath))
             {
-                logger.LogWarning(
-                    "Detected repeated cursor token while paging Pluggy v2/transactions for account {MaskedAccountId}; stopping pagination safely.",
-                    SensitiveDataRedactor.MaskIdentifier(accountId));
+                var warning = $"Repeated cursor detected while paging Pluggy v2/transactions for account {SensitiveDataRedactor.MaskIdentifier(accountId)}; pagination stopped.";
+                warnings.Add(warning);
+                logger.LogWarning("{Warning}", warning);
+                truncated = true;
                 break;
             }
 
@@ -198,9 +263,18 @@ public sealed class PluggyHttpClient(
                     var occurredAt = ParseFlexibleTimestamp(raw.Date);
                     if (string.IsNullOrWhiteSpace(raw.Id) || occurredAt is null)
                     {
-                        logger.LogWarning(
-                            "Skipping Pluggy transaction with missing id or date on account {MaskedAccountId}.",
-                            SensitiveDataRedactor.MaskIdentifier(accountId));
+                        var warning = $"Skipped transaction with missing id or date on account {SensitiveDataRedactor.MaskIdentifier(accountId)}.";
+                        warnings.Add(warning);
+                        logger.LogWarning("{Warning}", warning);
+                        continue;
+                    }
+
+                    var rawAmount = raw.AmountInAccountCurrency ?? raw.Amount;
+                    if (!rawAmount.HasValue)
+                    {
+                        var warning = $"Skipped transaction {SensitiveDataRedactor.MaskIdentifier(raw.Id)} with missing amount on account {SensitiveDataRedactor.MaskIdentifier(accountId)}.";
+                        warnings.Add(warning);
+                        logger.LogWarning("{Warning}", warning);
                         continue;
                     }
 
@@ -209,35 +283,40 @@ public sealed class PluggyHttpClient(
                         : new PluggyCreditCardMetadataDto(
                             InstallmentNumber: raw.CreditCardMetadata.InstallmentNumber,
                             TotalInstallments: raw.CreditCardMetadata.TotalInstallments,
-                            BillId: raw.CreditCardMetadata.BillId?.Trim(),
+                            BillId: raw.CreditCardMetadata.BillId is null ? null : PluggyRecordMapper.Truncate(raw.CreditCardMetadata.BillId.Trim(), 64),
                             PurchaseDate: ParseFlexibleTimestamp(raw.CreditCardMetadata.PurchaseDate));
 
-                    var effectiveAmount = raw.AmountInAccountCurrency ?? raw.Amount ?? 0m;
+                    var currencyCode = raw.AmountInAccountCurrency.HasValue
+                        ? "BRL"
+                        : NormalizeCurrency(raw.CurrencyCode);
 
                     transactions.Add(new PluggyTransactionDto(
-                        Id: raw.Id.Trim(),
-                        AccountId: string.IsNullOrWhiteSpace(raw.AccountId) ? accountId.Trim() : raw.AccountId.Trim(),
+                        Id: PluggyRecordMapper.Truncate(raw.Id.Trim(), 64),
+                        AccountId: PluggyRecordMapper.Truncate(string.IsNullOrWhiteSpace(raw.AccountId) ? accountId.Trim() : raw.AccountId.Trim(), 64),
                         OccurredAt: occurredAt.Value,
-                        Description: !string.IsNullOrWhiteSpace(raw.Description)
-                            ? raw.Description.Trim()
-                            : raw.DescriptionRaw?.Trim() ?? "Sem descricao",
-                        DescriptionRaw: raw.DescriptionRaw?.Trim(),
-                        Amount: effectiveAmount,
-                        CurrencyCode: NormalizeCurrency(raw.CurrencyCode),
-                        Category: raw.Category?.Trim(),
+                        Description: PluggyRecordMapper.Truncate(
+                            !string.IsNullOrWhiteSpace(raw.Description)
+                                ? raw.Description.Trim()
+                                : raw.DescriptionRaw?.Trim() ?? "Sem descricao",
+                            512),
+                        DescriptionRaw: raw.DescriptionRaw is null ? null : PluggyRecordMapper.Truncate(raw.DescriptionRaw.Trim(), 512),
+                        Amount: rawAmount.Value,
+                        CurrencyCode: currencyCode,
+                        Category: raw.Category is null ? null : PluggyRecordMapper.Truncate(raw.Category.Trim(), 160),
                         Type: raw.Type?.Trim(),
                         Status: string.IsNullOrWhiteSpace(raw.Status) ? "POSTED" : raw.Status.Trim(),
                         OperationType: raw.OperationType?.Trim(),
-                        MerchantName: raw.Merchant?.Name?.Trim(),
-                        MerchantBusinessName: raw.Merchant?.BusinessName?.Trim(),
-                        CreditCardMetadata: metadata));
+                        MerchantName: raw.Merchant?.Name is null ? null : PluggyRecordMapper.Truncate(raw.Merchant.Name.Trim(), 200),
+                        MerchantBusinessName: raw.Merchant?.BusinessName is null ? null : PluggyRecordMapper.Truncate(raw.Merchant.BusinessName.Trim(), 200),
+                        CreditCardMetadata: metadata,
+                        IsAmountInAccountCurrency: raw.AmountInAccountCurrency.HasValue));
                 }
             }
 
             currentPath = ResolveNextTransactionsPath(response?.Next);
         }
 
-        return transactions;
+        return new PluggyFetchResult<PluggyTransactionDto>(transactions, warnings, IsTruncated: truncated);
     }
 
     private static string BuildInitialTransactionsPath(string accountId, DateOnly? fromDate)
@@ -283,7 +362,9 @@ public sealed class PluggyHttpClient(
     }
 
     private static string NormalizeCurrency(string? rawCurrency)
-        => string.IsNullOrWhiteSpace(rawCurrency) ? "BRL" : rawCurrency.Trim().ToUpperInvariant();
+        => string.IsNullOrWhiteSpace(rawCurrency)
+            ? "BRL"
+            : PluggyRecordMapper.Truncate(rawCurrency.Trim().ToUpperInvariant(), 8);
 
     internal static DateOnly? ParseFlexibleDateOnly(string? raw)
     {

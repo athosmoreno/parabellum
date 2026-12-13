@@ -10,6 +10,7 @@ public static class ParabellumDiagnostics
 
     private static long _lastSuccessfulSyncUnixSeconds;
     private static long _lastMeasuredDatabaseSizeBytes;
+    private static TimeProvider _timeProvider = TimeProvider.System;
 
     public static ActivitySource ActivitySource { get; } = new(InstrumentationName, InstrumentationVersion);
     public static Meter Meter { get; } = new(InstrumentationName, InstrumentationVersion);
@@ -39,7 +40,8 @@ public static class ParabellumDiagnostics
                 return -1d;
             }
 
-            return Math.Max(0d, DateTimeOffset.UtcNow.ToUnixTimeSeconds() - lastUnix);
+            var nowUnix = Volatile.Read(ref _timeProvider).GetUtcNow().ToUnixTimeSeconds();
+            return Math.Max(0d, nowUnix - lastUnix);
         },
         unit: "s",
         description: "Seconds elapsed since the last successful synchronization run.");
@@ -49,6 +51,12 @@ public static class ParabellumDiagnostics
         observeValue: () => Interlocked.Read(ref _lastMeasuredDatabaseSizeBytes),
         unit: "By",
         description: "Latest measured PostgreSQL database size in bytes.");
+
+    public static void ConfigureTimeProvider(TimeProvider timeProvider)
+    {
+        ArgumentNullException.ThrowIfNull(timeProvider);
+        Volatile.Write(ref _timeProvider, timeProvider);
+    }
 
     public static void RecordSuccessfulSyncTimestamp(DateTimeOffset timestampUtc)
         => Interlocked.Exchange(ref _lastSuccessfulSyncUnixSeconds, timestampUtc.ToUnixTimeSeconds());
