@@ -20,7 +20,7 @@ RUN dotnet publish src/Parabellum.Host/Parabellum.Host.csproj \
     -o /app/publish \
     /p:UseAppHost=true
 
-FROM mcr.microsoft.com/dotnet/runtime:10.0 AS runtime
+FROM mcr.microsoft.com/dotnet/runtime:11.0 AS runtime
 WORKDIR /app
 
 ENV TZ=America/Sao_Paulo \
