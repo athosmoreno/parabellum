@@ -1,0 +1,4 @@
+# Categorization and merchant normalization rules (activated in Phase 4).
+version: 1
+merchant_aliases: []
+rules: []
